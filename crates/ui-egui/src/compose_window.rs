@@ -27,7 +27,7 @@ use egui::{Key, Ui};
 use mailcraft_model::Id;
 use serde_json::{Value, json};
 
-use super::{Open, Opens, What, embedded_layer, viewport_of};
+use super::{DialogOwner, Open, Opens, What, embedded_layer, viewport_of};
 use crate::forms::Verdict;
 use crate::{MailApp, theme::Tokens};
 
@@ -35,7 +35,7 @@ use crate::{MailApp, theme::Tokens};
 pub(super) const SIZE: [f32; 2] = [980.0, 720.0];
 
 /// The tabs of its ribbon, in order.
-pub(crate) const TABS: [&str; 4] = ["Message", "Insert", "Format Text", "Review"];
+pub(crate) const TABS: [&str; 5] = ["Message", "Insert", "Options", "Format Text", "Review"];
 
 /// The commands that answer a message: the reading pane is theirs, and a window only from a
 /// message's own window or when File › Options says so; at the bound they stay in the pane.
@@ -184,7 +184,8 @@ pub(crate) fn hint(app: &MailApp, id: &str) -> Option<Opens> {
 /// its own when there is no room for one is refused, unless the owner starts a new message or
 /// answers one (that one stays in the reading pane). An agent's are all refused: the reading pane is the owner's. Pop
 /// Out too, for a message that has no window yet.
-pub(crate) fn before_run(app: &MailApp, id: &str, params: &Value) -> Result<(), String> {
+pub(crate) fn before_run(app: &mut MailApp, id: &str, params: &Value) -> Result<(), String> {
+    super::let_go_of_gone(app);
     if !app.windows.full() {
         return Ok(());
     }
@@ -207,7 +208,7 @@ pub(crate) fn before_run(app: &MailApp, id: &str, params: &Value) -> Result<(), 
 /// The message being written of the draft `mail.editDraft` with `params` would open, when it is
 /// being written already.
 fn being_written(app: &MailApp, params: &Value) -> Option<u64> {
-    let draft = mailcraft_engine::p::id(params, "id").or_else(|| app.session.sel.focus())?;
+    let draft = mailcraft_engine::p::id(params, "id").or_else(|| app.session.reading())?;
     Some(app.session.all_composing().find(|c| c.draft == Some(draft))?.id)
 }
 
@@ -277,7 +278,7 @@ fn put_in_window(app: &mut MailApp, compose: u64, behind: bool) -> Result<u64, S
     if app.windows.full() {
         return Err(too_many());
     }
-    let window = app.windows.add(What::Compose { compose, tab: "Message" });
+    let window = app.windows.add(What::Compose { compose, tab: "Message" }, app.driven);
     if let Some(open) = app.windows.open.iter_mut().find(|w| w.id == window) {
         open.behind = behind;
         open.raise = !behind;
@@ -428,6 +429,9 @@ pub(super) fn follow_focus(app: &mut MailApp, ctx: &egui::Context) {
         && let Some(want) = self::target(app)
     {
         app.session.show_compose(want);
+        // The native menu was drawn this frame before the message became current, with its
+        // writing items greyed: draw it again (#2937).
+        ctx.request_repaint();
     }
 }
 
@@ -496,20 +500,26 @@ pub(crate) fn back(app: &mut MailApp, fronted: Option<Fronted>) {
 /// it, [`super::keys_of`]), and the body's chords (Ctrl+B, Z…) are the body's.
 fn run_keys(app: &mut MailApp, ctx: &egui::Context) {
     let in_body = crate::compose::editor::has_focus(ctx);
-    let pressed: Vec<(Key, egui::Modifiers)> = ctx.input(|i| {
-        i.events
-            .iter()
-            .filter_map(|e| match e {
-                egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
-            .take(8)
-            .collect()
-    });
-    for (key, modifiers) in pressed {
+    let events = ctx.input(|i| i.events.clone());
+    let (mac, typing) = (crate::keys::on_mac(ctx), ctx.egui_wants_keyboard_input());
+    let pressed: Vec<(usize, Key, egui::Modifiers)> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(at, e)| match e {
+            egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((at, *key, *modifiers)),
+            _ => None,
+        })
+        .take(8)
+        .collect();
+    for (at, key, modifiers) in pressed {
         let Some(name) = crate::keys::key_name(key) else { continue };
         let function = name.len() > 1 && name.starts_with('F') && name[1..].chars().all(|c| c.is_ascii_digit());
-        if !(modifiers.command || modifiers.alt || function) || (in_body && modifiers.command && crate::compose::editor::owns_chord(key)) {
+        if typing && crate::keys::typed_by_chord(mac, &events, at) {
+            continue;
+        }
+        if !(modifiers.command || modifiers.alt || function)
+            || (in_body && modifiers.command && crate::compose::editor::owns_chord(app, ctx, key, modifiers))
+        {
             continue;
         }
         let combo = crate::keys::combo(modifiers, name);
@@ -540,6 +550,8 @@ pub(super) fn contents(app: &mut MailApp, ui: &mut Ui, window: &mut Open, keyboa
     let t = Tokens::get(ui.ctx());
     let before: Vec<u64> = app.session.all_composing().map(|c| c.id).collect();
     let dialog = app.dialog.is_some();
+    let dialog_gen = app.windows.dialog_gen;
+    let next = app.dialog_next.take();
     let was = app.session.compose_id();
     app.session.show_compose(compose);
     let scope = app.hit.scope(id);
@@ -554,15 +566,21 @@ pub(super) fn contents(app: &mut MailApp, ui: &mut Ui, window: &mut Open, keyboa
         }
     });
     app.hit.scope(scope);
+    // One that waits for the owner's answer about a form open already, opened here: this window's.
+    match &mut app.dialog_next {
+        Some(opened) => opened.owner = Some(DialogOwner::Compose(compose)),
+        none => *none = next,
+    }
     let gone = app.session.composing_by_id(compose).is_none();
     let opened = app.session.all_composing().any(|c| !before.contains(&c.id));
-    if !dialog && app.dialog.is_some() {
-        // A dialog for this message (Insert Link, Word Count…), in the main window: the message
-        // stays current until it is answered, and the main window comes forward for it.
+    if app.dialog.is_some() && (!dialog || app.windows.dialog_gen != dialog_gen) {
+        // A dialog for this message (Insert Link, Word Count…), including one that took the
+        // place of a dialog already open: the message stays current until it is answered, and
+        // the dialog comes up over this window (inside the main one, where the windows are, it
+        // is the main window's). A dialog opened elsewhere bumps the generation too and is not
+        // claimed here.
         app.windows.focus = Some(compose);
-        if !ui.ctx().embed_viewports() {
-            ui.ctx().send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
-        }
+        app.windows.claim_dialog(DialogOwner::Compose(compose));
     } else if !opened
         && let Some(was) = was
         && was != compose

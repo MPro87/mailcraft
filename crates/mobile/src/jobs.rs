@@ -23,6 +23,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, PoisonError};
+use std::time::Instant;
 
 use mailcraft_engine::Session;
 use mailcraft_engine::cmd::tasks_remote::task_accounts;
@@ -80,6 +81,9 @@ fn real_runners() -> Runners {
 pub(crate) struct Jobs {
     pub(crate) calendar: CalendarJobs,
     pub(crate) tasks: TasksJobs,
+    /// For the device's log: the account of each job in flight and when it began.
+    calendar_began: Option<(Id, Instant)>,
+    tasks_began: Option<(Id, Instant)>,
 }
 
 impl Jobs {
@@ -119,6 +123,7 @@ impl SyncHost {
         let CalendarPolled::Answer(answer) = inner.jobs.calendar.poll(session) else { return };
         let mut answer = *answer;
         let account = answer.account;
+        self.log_job(inner.jobs.calendar_began.take(), "calendar and contacts", inner.active);
         let mut errors = std::mem::take(&mut answer.result.errors);
         if answer.stopped_early {
             errors.insert(0, words("The calendar couldn't be brought up to date: the job stopped unexpectedly").to_string());
@@ -142,7 +147,7 @@ impl SyncHost {
         let lang = session.interface_language;
         errors.extend(taken.problems.iter().chain(&taken.errors).map(|t| t.in_lang(lang)));
         for line in errors {
-            self.job_error(inner, session, line);
+            self.job_error(inner, session, account, line);
         }
     }
 
@@ -150,6 +155,7 @@ impl SyncHost {
     fn take_tasks(&self, inner: &mut Inner, session: &mut Session) {
         let lang = session.interface_language;
         let Some(answer) = inner.jobs.tasks.poll(session, lang) else { return };
+        self.log_job(inner.jobs.tasks_began.take(), "to-do", inner.active);
         let mut errors = answer.errors;
         if answer.stopped_early {
             errors.insert(0, words("The to-dos couldn't be kept in step: the job stopped unexpectedly").to_string());
@@ -163,7 +169,16 @@ impl SyncHost {
             let _ = self.keep_refresh(inner, session, answer.account, tokens, &mut errors);
         }
         for line in errors {
-            self.job_error(inner, session, line);
+            self.job_error(inner, session, answer.account, line);
+        }
+    }
+
+    /// The device's log line for a job that ended: its kind, account and time, and whether a
+    /// round's end waited for it.
+    fn log_job(&self, began: Option<(Id, Instant)>, kind: &str, in_round: bool) {
+        if let Some((account, since)) = began {
+            let during = if in_round { ", at the end of a round" } else { "" };
+            self.log(format!("{kind} job: account {account}, {} ms{during}", since.elapsed().as_millis()));
         }
     }
 
@@ -181,11 +196,11 @@ impl SyncHost {
 
     /// A line for the owner: in the round's summary while a round is under way, else in what the
     /// last one said ([`crate::SyncStatus::messages`]).
-    fn job_error(&self, inner: &mut Inner, session: &Session, line: String) {
+    fn job_error(&self, inner: &mut Inner, session: &Session, account: Id, line: String) {
         if inner.active {
-            crate::sync::add_error(&mut inner.errors, line);
+            crate::sync::add_error(inner.errors.entry(account).or_default(), line);
         } else {
-            crate::sync::add_error(&mut inner.last_errors, session.interface_language.t(&line).to_string());
+            crate::sync::add_error(inner.last_errors.entry(account).or_default(), session.interface_language.t(&line).to_string());
         }
     }
 
@@ -213,7 +228,10 @@ impl SyncHost {
 
         let look = session.calendar_due(&CalendarFacts { focused: false, backstage: false, reachable, busy }, now);
         for dropped in look.dropped.iter().filter(|d| !d.message.is_empty()).take(20) {
-            self.job_error(inner, session, dropped.message.clone());
+            self.job_error(inner, session, dropped.account, dropped.message.clone());
+        }
+        for (account, line) in look.said.iter().take(20) {
+            self.job_error(inner, session, *account, line.clone());
         }
         for plan in &look.plans {
             // (Only an account of the owner's own: a shared mailbox's calendars take a permission of their own.)
@@ -224,8 +242,10 @@ impl SyncHost {
             let Some(refresh) = inner.sr.refresh_for(session, &ctx, plan.account) else { continue };
             let auth = CalendarAuth { oauth: effective_oauth(oauth, &ctx.ids), refresh, access: String::new(), favorites: false };
             let run = runners.calendar.clone();
-            let launch = |req: GraphRequest| Some(self.host.run_job("mailcraft-calendar", move |_| run(req), || {}));
+            let wake = self.pacer.clone();
+            let launch = |req: GraphRequest| Some(self.host.run_job("mailcraft-calendar", move |_| run(req), move || wake.poke()));
             if inner.jobs.calendar.start(session, plan, auth, now, launch) {
+                inner.jobs.calendar_began = Some((plan.account, Instant::now()));
                 return 1;
             }
         }
@@ -241,8 +261,10 @@ impl SyncHost {
             }
             let refresh = refreshes.get(&account).cloned();
             let run = runners.tasks.clone();
-            let launch = |job: TasksJob| Some(self.host.run_job("mailcraft-tasks", move |_| run(job), || {}));
+            let wake = self.pacer.clone();
+            let launch = |job: TasksJob| Some(self.host.run_job("mailcraft-tasks", move |_| run(job), move || wake.poke()));
             if inner.jobs.tasks.start(session, account, |_| refresh, |o| effective_oauth(o, &ctx.ids), now, launch) {
+                inner.jobs.tasks_began = Some((account, Instant::now()));
                 return 1;
             }
         }

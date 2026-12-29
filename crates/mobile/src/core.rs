@@ -24,6 +24,8 @@ use crate::reminders::ScheduleWatch;
 use crate::sync::{FIRST_WAIT, SyncHost, follow_time_zone};
 use crate::{CoreError, DataRemoved, HostError, android};
 
+/// The most accounts a core is opened holding back (more than a phone has accounts).
+const MOST_HELD: usize = 256;
 /// The longest id of a command that is looked up, and the most bytes of parameters that are read:
 /// more is refused, as nothing a phone sends is that long.
 const MAX_COMMAND_ID: usize = 128;
@@ -155,11 +157,18 @@ impl Core {
 
     /// A core over the mailbox kept in `dir` (the app's private, no-backup folder), restored when
     /// there is one.
-    pub(crate) fn start_in(platform: Arc<dyn Platform>, dir: &str) -> Result<Arc<Core>, CoreError> {
+    /// `held`: the accounts held back from what starts by itself ([`Core::hold_background_sync`]).
+    pub(crate) fn start_in(platform: Arc<dyn Platform>, dir: &str, held: &[u64]) -> Result<Arc<Core>, CoreError> {
         // (The end-to-end build's one seam: its sign-in and Graph are the stand-in's.)
         #[cfg(feature = "e2e")]
         crate::e2e::route()?;
-        Core::start_stored(platform, |keep| keep.map_or_else(Session::empty, |k| Session::new(k.open())), SendReceive::new(), Some(dir.to_string()))
+        Core::start_stored(
+            platform,
+            |keep| keep.map_or_else(Session::empty, |k| Session::new(k.open())),
+            SendReceive::new(),
+            Some(dir.to_string()),
+            held,
+        )
     }
 
     /// [`Core::start`] with the Send/Receive state the caller made (the tests': runs that ask no server).
@@ -168,16 +177,18 @@ impl Core {
         make: impl FnOnce() -> Session + Send + 'static,
         send_receive: SendReceive,
     ) -> Result<Arc<Core>, CoreError> {
-        Core::start_stored(platform, move |_| make(), send_receive, None)
+        Core::start_stored(platform, move |_| make(), send_receive, None, &[])
     }
 
     /// The one start: `make` builds the session (given the mailbox's storage when there is one
-    /// it is to open from), on the core's thread.
+    /// it is to open from), on the core's thread. The accounts in `held` (at most [`MOST_HELD`])
+    /// are held back from what starts by itself before the driver's first wake.
     pub(crate) fn start_stored(
         platform: Arc<dyn Platform>,
         make: impl FnOnce(Option<&Keep>) -> Session + Send + 'static,
         send_receive: SendReceive,
         dir: Option<String>,
+        held: &[u64],
     ) -> Result<Arc<Core>, CoreError> {
         android::check()?;
         let native = Arc::new(Native { inner: platform.clone() });
@@ -227,19 +238,30 @@ impl Core {
             if default_date {
                 session.view.date = session.today();
             }
+            // The phone has no reading pane beside its list: it shows what the owner opens, and
+            // marks it read by its own setting. Nothing the session selects is shown, so nothing
+            // is marked read for being selected (the message a removal goes to, #2004).
+            session.view.reading_pane = mailcraft_engine::Pane::Off;
             session
         };
         let (jobs, inbox) = mpsc::sync_channel::<Job>(MAX_WAITING_JOBS);
         let memory_budget = host.memory_budget();
         // The phone runs Microsoft (Graph) accounts only, for a clock-started round as for an asked one.
-        let sync = Arc::new(SyncHost::new(host, platform.clone(), sink.clone(), send_receive.graph_only(), keep.clone()));
+        let mut send_receive = send_receive.own_kinds_only();
+        // Held before the driver starts, so that its first wake already leaves them out (an
+        // account that is gone is let go when the app says the hold again: `hold_background_sync`).
+        for account in held.iter().take(MOST_HELD) {
+            send_receive.hold(*account, true);
+        }
+        let sync = Arc::new(SyncHost::new(host, platform.clone(), sink.clone(), send_receive, keep.clone()));
         // The session is built before `start` returns, so a `make` that panics is an error here and
         // not a core whose every call would wait for a reply that never comes.
         let (ready_tx, ready) = mpsc::sync_channel::<bool>(1);
         let (done_tx, finished) = mpsc::sync_channel::<()>(1);
         let thread_keep = keep.clone();
+        let thread_sync = sync.clone();
         let spawned = std::thread::Builder::new().name("mailcraft-session".to_string()).spawn(move || {
-            run_session(make, inbox, &sink, &ready_tx, thread_keep.as_deref());
+            run_session(make, inbox, &sink, &ready_tx, thread_keep.as_deref(), &thread_sync);
             let _ = done_tx.send(());
         });
         let session_thread = spawned.as_ref().ok().map(|h| h.thread().id());
@@ -286,7 +308,7 @@ impl Core {
                 }
                 let Some(core) = weak.upgrade() else { return };
                 core.enqueue_tick();
-                wait = sync.next_wait();
+                wait = sync.wait_after_wake();
             }
         });
         if started.is_err() {
@@ -381,7 +403,14 @@ fn busy() -> CoreError {
 
 /// The session thread: one job after another, `RevChanged` when a job moved the revision, the
 /// autosave when it is due, and a last save when the core ends.
-fn run_session(make: impl FnOnce() -> Session, inbox: mpsc::Receiver<Job>, sink: &EventSink, ready: &mpsc::SyncSender<bool>, keep: Option<&Keep>) {
+fn run_session(
+    make: impl FnOnce() -> Session,
+    inbox: mpsc::Receiver<Job>,
+    sink: &EventSink,
+    ready: &mpsc::SyncSender<bool>,
+    keep: Option<&Keep>,
+    sync: &SyncHost,
+) {
     let Ok(mut session) = catch_unwind(AssertUnwindSafe(make)) else {
         let _ = ready.send(false);
         return sink.queue.close();
@@ -416,6 +445,8 @@ fn run_session(make: impl FnOnce() -> Session, inbox: mpsc::Receiver<Job>, sink:
         if now != last {
             last = now;
             sink.push(Event::RevChanged { rev: now });
+            sync.mailbox_changed();
+            let _ = catch_unwind(AssertUnwindSafe(|| sync.settle_notices(&session)));
             if catch_unwind(AssertUnwindSafe(|| reminders.changed(&session))).unwrap_or(false) {
                 sink.push(Event::ReminderScheduleChanged);
             }
@@ -445,7 +476,15 @@ impl Core {
     /// core ends. A file that can't be read is kept aside and a `StorageNotice` says so.
     #[uniffi::constructor]
     pub fn open(platform: Arc<dyn Platform>, data_dir: String) -> Result<Arc<Core>, CoreError> {
-        Core::start_in(platform, &data_dir)
+        Core::start_in(platform, &data_dir, &[])
+    }
+
+    /// [`Core::open`], with the accounts the owner held back (the app keeps them, the core only in
+    /// memory: [`Core::hold_background_sync`]) held before anything starts by itself, the first
+    /// wake of Send/Receive and the calendar's and to-dos' jobs included. At most 256 are taken.
+    #[uniffi::constructor]
+    pub fn open_holding(platform: Arc<dyn Platform>, data_dir: String, held: Vec<u64>) -> Result<Arc<Core>, CoreError> {
+        Core::start_in(platform, &data_dir, &held)
     }
 
     /// Write the mailbox to disk now (the app calls it from `onStop`). Nothing to do for a core
@@ -477,7 +516,9 @@ impl Core {
             // be gone, and a mailbox kept in memory would be written back by the next save. The
             // fresh one counts as saved, so nothing is written until the owner changes something;
             // the names of sign-ins still in the store are kept by `sync` for the retry.
-            session.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""));
+            session.replace_mailbox(mailcraft_model::Mailbox::with_local_account("", ""), None);
+            // The accounts held back went with it (a new one may come to have the same number).
+            sync.release_holds();
             if let Some(keep) = &keep {
                 keep.reset(session);
             }
@@ -530,6 +571,8 @@ impl Core {
         self.closing.store(true, Ordering::Release);
         // What is being fetched is called off: nothing it brings is taken in.
         self.sync.cancel_fetches(None);
+        // (A pull to refresh that waits for its mail is let go of; none waits after this.)
+        self.sync.close_waiters();
         self.sync.pacer.poke();
         // (A sign-in waiting for its page is called off; none begins after this.)
         self.signins.cancel();

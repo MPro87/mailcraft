@@ -10,16 +10,17 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use crate::bidi::{self, AlignFrom, Dir};
 use crate::data::{self, Budget};
 use crate::entities::unescape;
 use crate::look::{Holder, Look, is_box};
 use crate::media::Env;
 use crate::sheet;
-use crate::style::{self, Css, MsoList, Size, TableDisplay};
+use crate::style::{self, BASE_FONT_PX, Css, MsoList, RAISED_SCALE, Rise, Size, TableDisplay, Weight};
 use crate::tokenizer::{Tag, Token, Tokenizer};
 use crate::{
-    Align, Block, BlockKind, Cell, Insets, Length, Line, LineHeight, MAX_BLOCKS, MAX_BOX_PX, MAX_CELLS, MAX_INLINE_BOXES, MAX_INPUT, MAX_ROW_SPAN,
-    MAX_TABLE_COLUMNS, MAX_TABLE_DEPTH, MAX_TABLE_ROWS, Marker, Rgb, Row, Sides, Span, Table, VAlign, is_blank, is_safe_url, truncate,
+    Align, BgPicture, Block, BlockKind, Cell, Insets, Length, Line, LineHeight, MAX_BLOCKS, MAX_BOX_PX, MAX_CELLS, MAX_INLINE_BOXES, MAX_INPUT,
+    MAX_ROW_SPAN, MAX_TABLE_COLUMNS, MAX_TABLE_DEPTH, MAX_TABLE_ROWS, Marker, Rgb, Row, Sides, Span, Table, VAlign, is_blank, is_safe_url, truncate,
 };
 
 /// Deepest nesting of elements that is tracked; what is nested deeper keeps its text and loses its
@@ -39,17 +40,32 @@ const COPY_FLOOR: usize = 64 * 1024;
 /// Longest written-out list marker read from an Outlook list paragraph, in bytes.
 const MAX_MARKER: usize = 24;
 
+/// Most open SVG and MathML elements followed; one deeper leaves a template inside it counted.
+const MAX_FOREIGN: usize = 64;
+
 /// Most blank lines kept between two blocks.
 const MAX_SPACE: u8 = 3;
 
 /// The largest picture size a message can ask for, in CSS pixels.
 const MAX_IMAGE_PX: f32 = 8192.0;
 
+/// What a picture of the composer's text is read as where it stands ([`Record::Composer`]): the
+/// character its mark there starts with (`mailcraft_model::rich::OBJECT`).
+const STAND_IN: char = '\u{FFFC}';
+
+/// The shortest mark a picture of the composer's text has where it stands: [`STAND_IN`], one digit
+/// of its id, and [`STAND_IN`] again.
+const MIN_MARK: usize = 2 * STAND_IN.len_utf8() + 1;
+
 /// The original limit for text imported into the composer.
 const MAX_PASTE_FONT_PX: u8 = 32;
 
 /// Most text a cell of a data table holds, in bytes; a table with more in a cell is laying things out.
 const DATA_CELL_TEXT: usize = 240;
+
+/// The most text a cell over all of a table's columns holds: a separator or a note under the
+/// grid is not a column of it, and may say more than a cell of the grid may.
+const DATA_NOTE_TEXT: usize = DATA_CELL_TEXT * 10;
 
 /// Hostile HTML mail as display blocks.
 ///
@@ -104,31 +120,439 @@ pub fn parse_text(html: &str) -> Vec<Block> {
     build(html, false, &Env::default(), false).blocks
 }
 
+/// A text read in place of an `<img>` tag ([`parse_text_in_place`]): the tag's byte range in the
+/// HTML, as [`crate::text_imgs`] gives it, and the text.
+pub type InPlace = (std::ops::Range<usize>, String);
+
+/// [`parse_text`], each `<img>` tag of `in_place` (in the order of the HTML) read as its text, in
+/// its place, wherever the read draws it or leaves it out for its size alone: never where it is
+/// hidden itself or inside what is hidden, in a `<template>` or in text too small to read. The
+/// tags stay in the HTML, so the message's style sheet matches as it does without this (#2579).
+/// The read goes as far as it would in the HTML with each such tag replaced by its text. With any
+/// such tag, U+FFFC (the start of a picture's mark) comes only from these texts: the HTML's own
+/// text never puts one, written or as a character reference (`&#65532;`), so whoever reads the
+/// texts back finds each where its tag stands, and nowhere else.
+pub fn parse_text_in_place(html: &str, in_place: &[InPlace]) -> Vec<Block> {
+    build_in_place(html, false, &Env::default(), false, None, ComposeTables::Off, Record::No, in_place).blocks
+}
+
+/// [`parse_in`] without decoding the pictures written into the message (a `data:` picture's
+/// block has no data), with the pane's own caps and counts: for when only what it shows is asked.
+pub(crate) fn counted(html: &str, env: &Env) -> Vec<Block> {
+    build_with(html, false, env, false, None, ComposeTables::Off, Record::Seen).blocks
+}
+
+/// The `cid:` addresses of the pictures a pane `env` has a place for: those it draws, and the
+/// spacers it leaves out for their size alone ([`Seen::spacers`]). Never one hidden, in a
+/// `<template>` or past the caps.
+pub(crate) fn cid_pictures(html: &str, env: &Env) -> Vec<String> {
+    let built = build_with(html, false, env, false, None, ComposeTables::Off, Record::Seen);
+    let drawn = crate::images(&built.blocks).into_iter().filter_map(|b| match &b.kind {
+        BlockKind::Image { src, .. } if crate::is_cid(src) => Some(src.clone()),
+        _ => None,
+    });
+    drawn.chain(built.seen.unwrap_or_default().spacers).collect()
+}
+
 /// What [`build`] made.
 pub(crate) struct Built {
     pub blocks: Vec<Block>,
     pub dark_design: bool,
     /// The text of what the message hides, when it was asked for.
     pub hidden: String,
+    /// What of it is shown, token by token, when that was asked for.
+    pub seen: Option<Seen>,
 }
 
 pub(crate) fn build(html: &str, decode: bool, env: &Env, keep_hidden: bool) -> Built {
-    build_with(html, decode, env, keep_hidden, None)
+    build_with(html, decode, env, keep_hidden, None, ComposeTables::Off, Record::No)
+}
+
+/// What the reading pane shows of the tokens of `html` (cut to [`crate::MAX_INPUT_WITH_PICTURES`]),
+/// in their order: the one account of what is left out (hidden, in a `<template>`, too small to
+/// read, past the caps), which the quote of a reply or forward follows (`quote.rs`), so that the
+/// two can't disagree on where it starts and ends.
+#[derive(Default)]
+pub(crate) struct Seen {
+    /// For each token read: a text whether it is shown, a tag whether what follows it is. The
+    /// tokens past the end are not read.
+    pub shown: Vec<bool>,
+    /// The last text read was cut to this many bytes, at the end of what is read.
+    pub cut: Option<usize>,
+    /// Text the pane shows in place of what a token holds, written after it: Outlook's
+    /// written-out list marker, as the pane makes it again (a number, a label or a bullet).
+    pub after: Vec<(usize, String)>,
+    /// The `<img>` tokens whose picture the pane drew, in order: each with whether it took it in
+    /// the pictures written into a message that are decoded (always, for one on the web or
+    /// attached), and the bytes it decoded of it, when it decoded.
+    pub drawn: Vec<(usize, Drew)>,
+    /// In the composer's read of a text whose pictures it takes ([`Record::Composer`]), the
+    /// `<img>` tokens a picture of that text may stand for (`imgs.rs`), in order: each one drawn,
+    /// and each one left out for its size alone (two pixels or less, as a tracker is), with
+    /// whether it was; neither where text is too small to read (text there, as a picture's mark
+    /// in the composer's text is, is left out). Empty in any other read.
+    pub imgs: Vec<(usize, bool)>,
+    /// For each token read: whether reading it put something into the blocks (a character that
+    /// isn't white space, a picture's description, a picture, a rule).
+    pub put: Vec<bool>,
+    /// The read stopped short of the end: at a cap of blocks, rows or cells, or past what is read.
+    pub stopped: bool,
+    /// For each token that put something linked into the blocks, in order: the token and each
+    /// link address it gave what it put.
+    pub links: Vec<(usize, Arc<str>)>,
+    /// For each token that put something into the blocks, in order: the token and the look of
+    /// each block part it put there (its span's format with its block's kind, list marker,
+    /// alignment, indent and line), as the keys [`span_key`] and [`block_key`] give.
+    pub looks: Vec<(usize, LookKey, LookKey)>,
+    /// A grid kept for the composer has a cell or a row in it that holds what isn't shown (its
+    /// cell hidden in place, text too small to read, a token not shown but blank text linked to
+    /// nothing), or a row of no cells no cell spans into.
+    pub unshown_cell: bool,
+    /// The addresses of the `<img>` pictures of the message's own parts (`cid:`) left out for
+    /// their size alone ([`is_speck`]), in nothing hidden: spacers.
+    pub spacers: Vec<String>,
+}
+
+/// A picture the pane drew ([`Seen::drawn`]).
+#[derive(Clone, Default)]
+pub(crate) struct Drew {
+    /// Within the budget of the pictures written into a message (one on the web or attached is).
+    pub taken: bool,
+    /// What it decoded, when the reading decoded.
+    pub picture: Option<data::Picture>,
+}
+
+/// [`Seen`] of `html` read for a pane of the width and theme `env`, as the pane reads it; the
+/// pictures written into it decoded when `decode` (else only counted, as the pane counts them).
+pub(crate) fn seen(html: &str, env: &Env, decode: bool) -> Seen {
+    // lean: decoding, what the pane decodes (at most MAX_DATA_PICTURES_BYTES), in one look only.
+    build_with(html, decode, env, false, None, ComposeTables::Off, Record::Seen).seen.unwrap_or_default()
+}
+
+/// [`Seen`] of `html` as each of the panes `envs` shows it: what is shown in every one of them,
+/// the pictures decoded in the first when `decode`.
+/// With none, in each look its `@media` gives it ([`crate::media_envs`]), for a message no pane
+/// has said how it read; `None` when it has more looks than are told apart (what one of the
+/// others shows can't be known).
+pub(crate) fn seen_everywhere(html: &str, envs: &[Env], decode: bool) -> Option<Seen> {
+    let looks_of_media;
+    let envs = if envs.is_empty() {
+        let (looks, every) = crate::media::envs(&crate::media_lists(html));
+        if !every {
+            return None;
+        }
+        looks_of_media = looks;
+        &looks_of_media[..]
+    } else {
+        envs
+    };
+    let mut looks = envs.iter().enumerate().map(|(n, env)| seen(html, env, decode && n == 0));
+    let Some(mut out) = looks.next() else { return Some(Seen::default()) };
+    for other in looks {
+        let (short, long) = if other.shown.len() < out.shown.len() { (other, out) } else { (out, other) };
+        let cut = match (short.cut, long.cut) {
+            (Some(a), Some(b)) if short.shown.len() == long.shown.len() => Some(a.min(b)),
+            (a, b) if short.shown.len() == long.shown.len() => a.or(b),
+            (a, _) => a,
+        };
+        let mut shown = short.shown;
+        for (s, l) in shown.iter_mut().zip(&long.shown) {
+            *s &= *l;
+        }
+        let mut put = short.put;
+        for (s, l) in put.iter_mut().zip(&long.put) {
+            *s &= *l;
+        }
+        let after = both(short.after, &long.after);
+        let drawn = drawn_in_both(short.drawn, &long.drawn);
+        let stopped = short.stopped || long.stopped;
+        // (Only the composer's table read compares them.)
+        out = Seen { shown, cut, after, drawn, put, stopped, ..Seen::default() };
+    }
+    Some(out)
+}
+
+/// The pictures drawn in both `a` and `b`, in token order, walked side by side once: taken when
+/// both took it, with what either decoded of it then.
+fn drawn_in_both(a: Vec<(usize, Drew)>, b: &[(usize, Drew)]) -> Vec<(usize, Drew)> {
+    let mut b = b.iter().peekable();
+    let mut out = Vec::new();
+    for (at, drew) in a {
+        while b.next_if(|other| other.0 < at).is_some() {}
+        if let Some((_, other)) = b.next_if(|other| other.0 == at) {
+            let taken = drew.taken && other.taken;
+            let picture = drew.picture.or_else(|| other.picture.clone()).filter(|_| taken);
+            out.push((at, Drew { taken, picture }));
+        }
+    }
+    out
+}
+
+/// The markers in both `a` and `b`, each in token order: walked side by side, once.
+pub(crate) fn both(a: Vec<(usize, String)>, b: &[(usize, String)]) -> Vec<(usize, String)> {
+    let mut b = b.iter().peekable();
+    let mut out = Vec::new();
+    for item in a {
+        while b.next_if(|other| (other.0, other.1.as_str()) < (item.0, item.1.as_str())).is_some() {}
+        if b.next_if(|other| **other == item).is_some() {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// [`Seen`] of `html` read as the composer reads it ([`parse_text_own`], the reading pane's read
+/// of [`parse_text_with_tables`]) once the pictures it takes stand in its text as marks
+/// ([`Record::Composer`]): what the composer's text may hold of its pictures (`imgs.rs`).
+pub(crate) fn seen_by_composer(html: &str) -> Seen {
+    build_with(html, false, &Env::default(), false, None, ComposeTables::Off, Record::Composer).seen.unwrap_or_default()
 }
 
 /// [`parse_text`] for HTML the owner wrote (a draft of this program's): a link's address is
 /// judged by `accept` (which gives the address to keep, or `None` for no link) instead of the
 /// reading rule ([`is_safe_url`]). Never for received mail.
 pub fn parse_text_own(html: &str, accept: fn(&str) -> Option<String>) -> Vec<Block> {
-    build_with(html, false, &Env::default(), false, Some(accept)).blocks
+    build_with(html, false, &Env::default(), false, Some(accept), ComposeTables::Off, Record::No).blocks
 }
 
-fn build_with(html: &str, decode: bool, env: &Env, keep_hidden: bool, own_link: Option<fn(&str) -> Option<String>>) -> Built {
+/// Read spreadsheet geometry from the clipboard, or only from marked tables when reopening a draft.
+///
+/// The grid opens and closes rows its own way, so it could show, and send, what the reading pane
+/// leaves out (hidden, in a `<template>`, too small to read). So both are read, token by token
+/// alike, and the grid is given only when it shows nothing the pane's read doesn't
+/// ([`shows_no_more`]); else the pane's read ([`parse_text`], or [`parse_text_own`] for a draft).
+pub fn parse_text_with_tables(html: &str, own_link: Option<fn(&str) -> Option<String>>) -> Vec<Block> {
+    parse_text_with_tables_in_place(html, own_link, &[])
+}
+
+/// [`parse_text_with_tables`], each `<img>` tag of `in_place` read as its text, in its place, as
+/// [`parse_text_in_place`] reads it (in both reads).
+pub fn parse_text_with_tables_in_place(html: &str, own_link: Option<fn(&str) -> Option<String>>, in_place: &[InPlace]) -> Vec<Block> {
+    let tables = if own_link.is_some() { ComposeTables::Marked } else { ComposeTables::All };
+    let read = |tables| build_in_place(html, false, &Env::default(), false, own_link, tables, Record::Looks, in_place);
+    let pane = read(ComposeTables::Off);
+    // (Without a table the two reads are one; longer than is read, the pane's is given.)
+    if !has_table(html) || in_place_len(html.len(), in_place) > crate::MAX_INPUT {
+        return pane.blocks;
+    }
+    let grid = read(tables);
+    match (&grid.seen, &pane.seen) {
+        (Some(g), Some(p)) if shows_no_more(g, &grid.blocks, p, &pane.blocks) => grid.blocks,
+        _ => pane.blocks,
+    }
+}
+
+/// Whether `html` writes a `<table>` anywhere (the only element the grid reads its own way).
+fn has_table(html: &str) -> bool {
+    html.as_bytes().windows(6).any(|w| w.eq_ignore_ascii_case(b"<table"))
+}
+
+/// Whether a read (`grid`, `g`) shows nothing that another of the same HTML (`pane`, `p`)
+/// doesn't: no token puts anything into it, gives it a link address or a look (format, list
+/// marker, alignment, indent) that it doesn't put into the other; no written-out marker, and no
+/// table or cell colour, line colour or picture is there that isn't in the other. Fails closed:
+/// when either read stopped short or cut text, they read a different number of tokens, or the
+/// grid keeps a cell or row that holds what isn't shown ([`Seen::unshown_cell`]).
+fn shows_no_more(g: &Seen, grid: &[Block], p: &Seen, pane: &[Block]) -> bool {
+    if g.stopped || p.stopped || g.cut.is_some() || p.cut.is_some() || g.put.len() != p.put.len() || g.unshown_cell {
+        return false;
+    }
+    let pane_links: std::collections::BTreeSet<(usize, &str)> = p.links.iter().map(|(at, link)| (*at, &**link)).collect();
+    let pane_looks: std::collections::BTreeSet<&(usize, LookKey, LookKey)> = p.looks.iter().collect();
+    g.put.iter().zip(&p.put).all(|(g, p)| *p || !*g)
+        && both(g.after.clone(), &p.after).len() == g.after.len()
+        && g.links.iter().all(|(at, link)| pane_links.contains(&(*at, &**link)))
+        && g.looks.iter().all(|look| pane_looks.contains(look))
+        && marks(grid).is_subset(&marks(pane))
+}
+
+/// What the token being read (the next in `seen`) put into the blocks is linked to `link`
+/// ([`Seen::links`]).
+fn put_link(seen: &mut Seen, link: &Arc<str>) {
+    let at = seen.shown.len();
+    if seen.links.last().is_none_or(|last| last.0 != at || last.1 != *link) {
+        seen.links.push((at, Arc::clone(link)));
+    }
+}
+
+/// A look, written out ([`Seen::looks`]): compared whole, never as a hash of it.
+type LookKey = Rc<[u8]>;
+
+/// `text` into a key, its length first.
+fn key_text(key: &mut Vec<u8>, text: Option<&str>) {
+    match text {
+        Some(text) => {
+            key.push(1);
+            key.extend((text.len() as u64).to_le_bytes());
+            key.extend(text.as_bytes());
+        }
+        None => key.push(0),
+    }
+}
+
+fn key_colour(key: &mut Vec<u8>, colour: Option<Rgb>) {
+    match colour {
+        Some(Rgb(r, g, b)) => key.extend([1, r, g, b]),
+        None => key.push(0),
+    }
+}
+
+/// `span`'s format into a key: all that shows of it but its text and link.
+fn key_span(key: &mut Vec<u8>, span: &Span) {
+    let flags = [span.bold, span.italic, span.underline, span.strike, span.code, span.bare];
+    key.push(flags.iter().enumerate().fold(0u8, |out, (n, on)| out | (u8::from(*on) << n)));
+    key.extend(span.weight.map_or([0, 0, 0], |w| {
+        let [a, b] = w.to_le_bytes();
+        [1, a, b]
+    }));
+    key_colour(key, span.color);
+    key_colour(key, span.background);
+    key.extend(span.size.map_or([0, 0], |size| [1, size]));
+    key.extend(span.rise.to_le_bytes());
+    key_text(key, span.font.as_deref());
+}
+
+/// The look of a span's format ([`Seen::looks`]).
+fn span_key(span: &Span) -> LookKey {
+    let mut key = Vec::new();
+    key_span(&mut key, span);
+    key.into()
+}
+
+/// The look of a block but its spans ([`Seen::looks`]): its kind, list marker, alignment,
+/// direction, quote, indent and line, and a picture's address and size.
+fn block_key(block: &Block) -> LookKey {
+    // (Which kind, its level or depth, its number, its label or address, its size.)
+    let (kind, level, number, text, width, height): (u8, u8, u32, Option<&str>, Option<u16>, Option<u16>) = match &block.kind {
+        BlockKind::Paragraph => (0, 0, 0, None, None, None),
+        BlockKind::Heading(level) => (1, *level, 0, None, None, None),
+        BlockKind::ListItem { marker: Marker::Bullet, depth } => (2, *depth, 0, None, None, None),
+        BlockKind::ListItem { marker: Marker::Number(n), depth } => (3, *depth, *n, None, None, None),
+        BlockKind::ListItem { marker: Marker::Label(label), depth } => (4, *depth, 0, Some(label), None, None),
+        BlockKind::ListItem { marker: Marker::None, depth } => (5, *depth, 0, None, None, None),
+        BlockKind::Preformatted => (6, 0, 0, None, None, None),
+        BlockKind::Rule => (7, 0, 0, None, None, None),
+        BlockKind::Image { src, width, height, .. } => (8, 0, 0, Some(src), *width, *height),
+        BlockKind::Table(_) => (9, 0, 0, None, None, None),
+    };
+    let mut key = vec![kind, level];
+    key.extend(number.to_le_bytes());
+    key_text(&mut key, text);
+    for size in [width, height] {
+        let [a, b] = size.unwrap_or(0).to_le_bytes();
+        key.extend([u8::from(size.is_some()), a, b]);
+    }
+    let align = match block.align {
+        Align::Left => 0,
+        Align::Center => 1,
+        Align::Right => 2,
+    };
+    let style = match block.line.style {
+        crate::LineStyle::Solid => 0,
+        crate::LineStyle::Dashed => 1,
+        crate::LineStyle::Dotted => 2,
+    };
+    key.extend([align, u8::from(block.rtl), block.quote, u8::from(block.in_item), block.inset[0], block.inset[1], block.line.width, style]);
+    key_colour(&mut key, block.line.color);
+    key.into()
+}
+
+/// What blocks show beside their text, for [`shows_no_more`].
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Mark<'a> {
+    Colour(u8, u8, u8),
+    Picture(&'a str),
+}
+
+/// Every [`Mark`] of the tables in `blocks`, at any depth (what a block itself shows is in
+/// [`Seen::looks`]).
+fn marks(blocks: &[Block]) -> std::collections::BTreeSet<Mark<'_>> {
+    let colour = |c: Rgb| Mark::Colour(c.0, c.1, c.2);
+    let mut out = std::collections::BTreeSet::new();
+    let mut todo = vec![blocks];
+    while let Some(blocks) = todo.pop() {
+        for block in blocks {
+            if let BlockKind::Table(table) = &block.kind {
+                out.extend(table.background.map(colour));
+                out.extend(table.lines.iter().filter_map(|line| line.color).map(colour));
+                out.extend(table.bg_picture.as_deref().map(|p| Mark::Picture(&p.src)));
+                for cell in table.rows.iter().flat_map(|row| &row.cells) {
+                    out.extend(cell.background.map(colour));
+                    out.extend(cell.lines.iter().filter_map(|line| line.color).map(colour));
+                    out.extend(cell.bg_picture.as_deref().map(|p| Mark::Picture(&p.src)));
+                    todo.push(&cell.blocks);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What a read records of what it shows ([`Seen`]).
+enum Record {
+    No,
+    /// As [`seen`] does: the pictures written into the message counted, not decoded, unless the
+    /// read decodes, and the reading pane's font limit.
+    Seen,
+    /// For a read whose blocks are given as well: the read itself unchanged, and the looks of
+    /// what it puts ([`Seen::looks`]).
+    Looks,
+    /// The composer's read of a text whose pictures it takes ([`seen_by_composer`]): as
+    /// [`Record::No`] reads, with what is shown noted, and a picture drawn from a `cid:` address
+    /// read as the mark the composer's text puts in its place, which is text.
+    Composer,
+}
+
+#[derive(Clone, Copy)]
+enum ComposeTables {
+    Off,
+    All,
+    Marked,
+}
+
+fn build_with(
+    html: &str,
+    decode: bool,
+    env: &Env,
+    keep_hidden: bool,
+    own_link: Option<fn(&str) -> Option<String>>,
+    compose_tables: ComposeTables,
+    record: Record,
+) -> Built {
+    build_in_place(html, decode, env, keep_hidden, own_link, compose_tables, record, &[])
+}
+
+/// How long HTML `len` bytes long is with each tag of `in_place` replaced by its text.
+fn in_place_len<'a>(len: usize, in_place: impl IntoIterator<Item = &'a InPlace>) -> usize {
+    in_place.into_iter().fold(len, |len, (tag, text)| len.saturating_sub(tag.len()).saturating_add(text.len()))
+}
+
+fn build_in_place(
+    html: &str,
+    decode: bool,
+    env: &Env,
+    keep_hidden: bool,
+    own_link: Option<fn(&str) -> Option<String>>,
+    compose_tables: ComposeTables,
+    record: Record,
+    in_place: &[InPlace],
+) -> Built {
     let mut builder = Builder::new(decode);
+    builder.seen = (!matches!(record, Record::No)).then(Seen::default);
+    builder.count_only = matches!(record, Record::Seen) && !decode;
+    builder.looks = matches!(record, Record::Looks);
+    builder.stand_in = matches!(record, Record::Composer);
     builder.own_link = own_link;
+    builder.compose_tables = compose_tables;
     builder.unseen = keep_hidden.then(String::new);
     let html = truncate(html, crate::MAX_INPUT_WITH_PICTURES);
-    builder.copies = html.len().saturating_mul(COPY_ALLOWANCE).saturating_add(COPY_FLOOR);
+    // (A tag read as a text of its own counts as that text, as if the HTML held it instead.)
+    let in_place: Vec<&InPlace> = in_place.iter().filter(|(tag, _)| tag.end <= html.len()).collect();
+    builder.marks = !in_place.is_empty();
+    builder.copies = in_place_len(html.len(), in_place.iter().copied()).saturating_mul(COPY_ALLOWANCE).saturating_add(COPY_FLOOR);
+    let mut in_place = in_place.into_iter().peekable();
+    // What the texts read in place of tags add to the input past the tags themselves.
+    let mut longer = 0usize;
     // The message's style sheets, read once for the whole message; the nth start tag below is
     // the nth element of the tree they were matched against.
     let mut look = Look::new(html, env);
@@ -144,20 +568,45 @@ fn build_with(html: &str, decode: bool, env: &Env, keep_hidden: bool, own_link: 
             opened = opened.saturating_add(1);
         }
         if builder.count >= MAX_BLOCKS {
+            builder.stop();
             break;
         }
         if let Token::Open(tag) = &token
-            && tag.name == "img"
-            && let Some(src) = tag.raw_attr("src").filter(|src| data::is_data(src))
+            && let Some(src) = picture_text(tag)
         {
             pictures = pictures.saturating_add(src.len());
         }
-        let over = tokens.pos().saturating_sub(pictures).saturating_sub(MAX_INPUT);
+        // (In the composer's text an `<img>` of a `cid:` picture is a mark, as short as
+        // `MIN_MARK`: it is read as far as that text would be read, `Record::Composer`.)
+        if builder.stand_in
+            && let Token::Open(tag) = &token
+            && tag.name == "img"
+            && cid_picture(tag)
+        {
+            pictures = pictures.saturating_add(tokens.pos().saturating_sub(tokens.start()).saturating_sub(MIN_MARK));
+        }
+        if let Token::Open(tag) = &token
+            && tag.name == "img"
+        {
+            let start = tokens.start();
+            while in_place.next_if(|(tag, _)| tag.start < start).is_some() {}
+            if let Some((tag, text)) = in_place.next_if(|(tag, _)| tag.start == start && tag.end == tokens.pos()) {
+                pictures = pictures.saturating_add(tag.len().saturating_sub(text.len()));
+                longer = longer.saturating_add(text.len().saturating_sub(tag.len()));
+                builder.in_place = Some(text.clone());
+            }
+        }
+        let over = tokens.pos().saturating_add(longer).saturating_sub(pictures).saturating_sub(MAX_INPUT);
         if over > 0 {
             // The rest of the text that ends past the input read, as if the input ended there.
             if let Token::Text(text) = token {
-                builder.token(Token::Text(truncate(text, text.len().saturating_sub(over))));
+                let text = truncate(text, text.len().saturating_sub(over));
+                builder.token(Token::Text(text));
+                if let Some(seen) = builder.seen.as_mut() {
+                    seen.cut = Some(text.len());
+                }
             }
+            builder.stop();
             break;
         }
         builder.at = (tokens.pos(), opened);
@@ -167,6 +616,7 @@ fn build_with(html: &str, decode: bool, env: &Env, keep_hidden: bool, own_link: 
         };
         let took = builder.took;
         builder.token(token);
+        builder.in_place = None;
         // Shown: the builder took the element, and neither it nor an element around it is hidden
         // (nor is it in a `<template>`).
         if dark_hit && builder.took > took && builder.hidden == 0 && builder.template == 0 {
@@ -175,7 +625,29 @@ fn build_with(html: &str, decode: bool, env: &Env, keep_hidden: bool, own_link: 
     }
     let dark_design = look.dark_design();
     let hidden = builder.unseen.take().unwrap_or_default();
-    Built { blocks: builder.finish(), dark_design, hidden }
+    let (blocks, seen) = builder.finish();
+    Built { blocks, dark_design, hidden, seen }
+}
+
+/// Whether a picture's address is a `cid:` one: an attached picture.
+fn is_cid(src: &str) -> bool {
+    src.get(..4).is_some_and(|scheme| scheme.eq_ignore_ascii_case("cid:"))
+}
+
+/// Whether an `<img>` shows a picture from a `cid:` address, as the reading takes its address.
+fn cid_picture(tag: &Tag<'_>) -> bool {
+    picture_url(tag.attr("src")).is_some_and(|src| is_cid(&src))
+}
+
+/// The text of a picture written into the element (an `<img>`'s, or the `background` of a table,
+/// a cell or the body, #601), which isn't counted against [`MAX_INPUT`].
+pub(crate) fn picture_text<'a>(tag: &'a Tag<'_>) -> Option<&'a str> {
+    let attribute = match tag.name.as_ref() {
+        "img" => "src",
+        "table" | "td" | "th" | "body" => "background",
+        _ => return None,
+    };
+    tag.raw_attr(attribute).filter(|src| data::is_data(src))
 }
 
 /// For an element that asks to be a box on a line: the id of what holds it, when everything
@@ -211,6 +683,8 @@ fn box_holder(builder: &Builder, look: &mut Look<'_>, tag: &Tag<'_>) -> Option<u
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Style {
     bold: bool,
+    /// The weight, when it is neither 400 nor (bold) 700 ([`Span::weight`]).
+    weight: Option<u16>,
     italic: bool,
     underline: bool,
     strike: bool,
@@ -218,8 +692,18 @@ struct Style {
     color: Option<Rgb>,
     background: Option<Rgb>,
     size: Option<u8>,
+    /// How far the text is raised, or below 0 lowered ([`Span::rise`]).
+    rise: i8,
+    /// The size of the text on the line that raised text is raised from: what [`Style::rise`] is of.
+    rise_from: f32,
+    /// The size of a heading's text that names none: what the size of a superscript in it is a share of.
+    heading: Option<u8>,
     font: Option<Rc<str>>,
     align: Align,
+    /// Whether that alignment names a side or follows the direction ([`bidi::placed`]).
+    align_from: AlignFrom,
+    /// The direction asked for (`dir`, `direction`), inherited as in a browser.
+    dir: Dir,
     /// The alignment in force comes from the `align` of a cell, a row, a `<div>` or a `<p>`, or
     /// from a `<center>`, not from a style: a table inside starts again at the left, as in a
     /// browser (its `-webkit-` alignments).
@@ -237,6 +721,9 @@ struct Style {
     /// newsletters set a size of nothing around their pictures and columns to close the gaps
     /// between them.
     tiny: bool,
+    /// That size is more than nothing (`1px`, not `0`): its text, though not shown, still takes a
+    /// line of a pixel or so, as a divider's `&nbsp;` does in a browser.
+    tiny_some: bool,
     /// The element that asked for that size carries a class or an id itself: what is in the
     /// elements inside it is not held to it.
     tiny_hooked: bool,
@@ -247,21 +734,26 @@ impl Style {
         Span {
             text,
             bold: self.bold,
+            weight: self.weight,
             italic: self.italic,
             underline: self.underline,
             strike: self.strike,
             code: self.code,
             link: self.link.clone(),
             bare: self.bare && self.link.is_some(),
+            found: false,
+            cut: false,
             color: self.color,
             background: self.background,
             size: self.size,
             font: self.font.as_deref().map(str::to_string),
+            rise: self.rise,
         }
     }
 
     fn matches(&self, span: &Span) -> bool {
         self.bold == span.bold
+            && self.weight == span.weight
             && self.italic == span.italic
             && self.underline == span.underline
             && self.strike == span.strike
@@ -269,6 +761,7 @@ impl Style {
             && self.color == span.color
             && self.background == span.background
             && self.size == span.size
+            && self.rise == span.rise
             && self.font.as_deref() == span.font.as_deref()
             && self.link.as_deref() == span.link.as_deref()
             && (self.bare && self.link.is_some()) == span.bare
@@ -296,6 +789,8 @@ impl Style {
 #[derive(Clone, Debug, Default)]
 struct Delta {
     bold: Option<bool>,
+    /// A `font-weight`, which `bold` stands in for where it is not read against the weight around.
+    weight: Option<Weight>,
     italic: Option<bool>,
     underline: Option<bool>,
     strike: Option<bool>,
@@ -304,8 +799,15 @@ struct Delta {
     color: Option<Option<Rgb>>,
     background: Option<Rgb>,
     size: Option<Size>,
+    /// How far an inline element raises its text (`<sup>`, `vertical-align: super`).
+    rise: Option<Rise>,
+    /// A heading's own size ([`Style::heading`]).
+    heading: Option<u8>,
     font: Option<Rc<str>>,
     align: Option<Align>,
+    /// Whether that alignment names a side or follows the direction.
+    align_from: AlignFrom,
+    dir: Option<Dir>,
     /// That alignment is one a table inside starts again from ([`Style::align_attr`]).
     align_attr: bool,
     /// A table: the `align` of a cell, a row, a `<div>` or a `<p>`, or a `<center>`, outside does
@@ -332,6 +834,7 @@ impl Delta {
     fn of(css: &Css) -> Delta {
         Delta {
             bold: css.bold,
+            weight: css.weight,
             italic: css.italic,
             underline: css.underline,
             strike: css.strike,
@@ -339,6 +842,8 @@ impl Delta {
             size: css.size,
             font: css.font.as_deref().map(Rc::from),
             align: css.align,
+            align_from: css.align_from,
+            dir: css.direction,
             line_height: css.line_height,
             ..Delta::default()
         }
@@ -346,11 +851,22 @@ impl Delta {
 
     /// The alignment the `align` of a cell, a row, a `<div>` or a `<p>` (or a `<center>`) asks
     /// for, unless a style asks for one.
-    fn or_attr_align(&mut self, align: Option<Align>) {
-        if self.align.is_none() && align.is_some() {
-            self.align = align;
+    fn or_attr_align(&mut self, value: Option<&str>) {
+        if self.align.is_none() && self.or_attr_side(value) {
             self.align_attr = true;
         }
+    }
+
+    /// The side an `align` attribute names, for an element whose style names none; whether it
+    /// gave one. `justify` is not a side: the text stays at the start of its line, as a style's
+    /// `text-align: justify` does ([`AlignFrom::Flow`]).
+    fn or_attr_side(&mut self, value: Option<&str>) -> bool {
+        let Some(align) = value.and_then(style::attr_align) else {
+            return false;
+        };
+        self.align = Some(align);
+        self.align_from = if value.is_some_and(style::attr_justify) { AlignFrom::Flow } else { AlignFrom::Side };
+        true
     }
 
     /// The style inside the element.
@@ -362,13 +878,22 @@ impl Delta {
         style.tiny_hooked = false;
         if self.cell {
             style.bold = false;
+            style.weight = None;
             style.italic = false;
             style.underline = false;
             style.strike = false;
             style.code = false;
             style.background = None;
+            style.rise = 0;
         }
-        style.bold = self.bold.unwrap_or(style.bold);
+        if let Some(weight) = self.weight {
+            let n = weight.within(style.weight.unwrap_or(if style.bold { 700 } else { 400 }));
+            style.bold = n >= 600;
+            style.weight = Some(n).filter(|n| *n != 400 && *n != 700);
+        } else if let Some(bold) = self.bold {
+            style.bold = bold;
+            style.weight = None;
+        }
         style.italic = self.italic.unwrap_or(style.italic);
         style.underline = self.underline.unwrap_or(style.underline);
         style.strike = self.strike.unwrap_or(style.strike);
@@ -381,13 +906,19 @@ impl Delta {
         }
         if self.table && style.align_attr {
             style.align = Align::Left;
+            style.align_from = AlignFrom::Nothing;
             style.align_attr = false;
             style.align_reset = true;
         }
         if let Some(align) = self.align {
             style.align = align;
+            // (`align`, given as an attribute, names a side.)
+            style.align_from = if self.align_from == AlignFrom::Flow { AlignFrom::Flow } else { AlignFrom::Side };
             style.align_attr = self.align_attr;
             style.align_reset = false;
+        }
+        if let Some(dir) = self.dir {
+            style.dir = dir;
         }
         if let Some(line_height) = self.line_height {
             style.line_height = line_height;
@@ -399,15 +930,33 @@ impl Delta {
             style.link = link.clone();
             style.bare = self.bare;
         }
+        if let Some(rise) = self.rise {
+            let around = parent.size.or(parent.heading).map_or(BASE_FONT_PX, f32::from);
+            if style.rise == 0 {
+                style.rise_from = around;
+            }
+            style.rise = rise.within(style.rise, around, style.rise_from);
+        }
+        if self.heading.is_some() {
+            style.heading = self.heading;
+        }
         if let Some(size) = self.size {
             // A share of a size that is nothing is nothing still.
-            let resolved = if parent.tiny && matches!(size, Size::Scale(_)) { None } else { size.resolve(parent.size, max_font_px) };
+            let resolved = if parent.tiny && matches!(size, Size::Scale(_)) {
+                None
+            } else {
+                size.resolve(parent.size.or(parent.heading.filter(|_| self.rise.is_some())), max_font_px)
+            };
             match resolved {
                 Some(px) => {
                     style.size = Some(px);
                     style.tiny = false;
                 }
                 None => {
+                    style.tiny_some = match size {
+                        Size::Px(px) => px > 0.0,
+                        Size::Scale(scale) => scale > 0.0 && (!parent.tiny || parent.tiny_some),
+                    };
                     style.tiny = true;
                     style.tiny_hooked = self.hooked;
                 }
@@ -459,6 +1008,8 @@ struct BoxBuild {
     radius: u8,
     /// The room left and right of the box.
     margin: [u8; 2],
+    /// The height of a coloured bar, when the box holds nothing ([`bar_px`]).
+    bar: Option<u8>,
     /// `display: inline-block`: a box on a line.
     inline: bool,
     /// `display: table`: a block as wide as what it holds, which stands at the left (or in the
@@ -466,11 +1017,16 @@ struct BoxBuild {
     table: bool,
     /// What holds it, for telling whether a box before it is on its line ([`Frame::after_box`]).
     parent: usize,
+    bg_picture: Option<Box<BgPicture>>,
 }
 
 #[derive(Debug)]
 struct TableBuild {
+    /// Spacing already queued when an implied table opened.
+    before: (u8, u8, u8),
     rows: Vec<Row>,
+    compose_grid: bool,
+    row_group_start: usize,
     width: Option<Length>,
     background: Option<Rgb>,
     align: Align,
@@ -504,7 +1060,13 @@ struct TableBuild {
     /// The row being read is the last one this table may have.
     last_row: bool,
     spacing: Option<u8>,
+    /// `cellpadding`: the room inside each of its cells on the sides they give none of their own.
+    cell_padding: Option<u8>,
+    /// The table section being read (`<tbody>`, `<thead>`, `<tfoot>`) is not there (`display:
+    /// none`, `hidden`): its rows are gone with it.
+    section_gone: bool,
     inline: bool,
+    bg_picture: Option<Box<BgPicture>>,
     /// A box on a line floated to the side `align` says ([`Table::float`]).
     float: bool,
     /// What holds it, when it is a box on a line ([`BoxBuild::parent`]).
@@ -519,6 +1081,9 @@ struct RowBuild {
     valign: Option<VAlign>,
     /// At [`MAX_TABLE_COLUMNS`]: the last cell takes what follows.
     full: bool,
+    /// Not there at all (`display: none`, `hidden`): left out, with its cells. A row hidden in
+    /// its place keeps it, its cells held ([`Cell::held`]).
+    gone: bool,
 }
 
 #[derive(Debug)]
@@ -533,6 +1098,21 @@ struct CellBuild {
     padding: Option<Insets>,
     radius: u8,
     valign: Option<VAlign>,
+    bg_picture: Option<Box<BgPicture>>,
+    /// The height of a coloured bar, when the cell holds nothing ([`bar_px`]).
+    bar: Option<u8>,
+    /// Not there at all (`display: none`, `hidden`): it is left out of its row, as in a browser.
+    gone: bool,
+    /// Hidden in its place ([`Cell::held`]).
+    held: bool,
+    /// It held text of a size more than nothing that was too small to keep ([`Style::tiny_some`]).
+    faint: bool,
+    /// [`Builder::unshown`] when it was opened.
+    unshown_at: usize,
+    /// Its own style gives it padding on a side (not the table's `cellpadding`).
+    padded: bool,
+    /// The room of spacer rows at its foot ([`Cell::room_below`]).
+    room_below: u8,
 }
 
 /// What an open element is.
@@ -554,8 +1134,8 @@ enum Kind {
         /// A paragraph gap follows the list (it has a bottom margin).
         margin: bool,
     },
-    /// With the depth of its list.
-    Item(u8),
+    /// A list item: the depth of its list, and which one it is ([`Block::item`]).
+    Item(u8, u32),
     /// `margin`: a paragraph gap follows it.
     Quote {
         margin: bool,
@@ -604,6 +1184,8 @@ struct Frame {
     space: u8,
     /// The pixels of margin waiting for the next block.
     gap: u8,
+    /// The pixels of spacer rows since the last block, kept by the cell when no block follows.
+    spacer: u8,
     /// The last thing added was a box on a line, held by the element with this id.
     after_box: Option<usize>,
     /// White space was written since that box.
@@ -626,6 +1208,16 @@ struct Builder {
     spans: Vec<Span>,
     kind: BlockKind,
     align: Align,
+    /// Where that alignment came from, and the direction asked for: with the block's text, the
+    /// side it stands at ([`bidi`]).
+    align_from: AlignFrom,
+    dir: Dir,
+    /// It is part of a list item ([`Block::in_item`]).
+    in_item: bool,
+    /// Which one ([`Block::item`]).
+    in_which: u32,
+    /// The list items opened so far.
+    items: u32,
     line_height: Option<LineHeight>,
     /// The enclosing block's value, when an inline element supplies a tentative override.
     block_line_height: Option<LineHeight>,
@@ -648,6 +1240,7 @@ struct Builder {
     unseen: Option<String>,
     /// How a link's address is judged, when the HTML is the owner's own ([`parse_text_own`]).
     own_link: Option<fn(&str) -> Option<String>>,
+    compose_tables: ComposeTables,
     /// A space is due before the next hidden word.
     unseen_gap: bool,
     /// Open tables that a stray `<tr>` or `<td>` started.
@@ -684,6 +1277,42 @@ struct Builder {
     /// What the spans and pictures still to be made may repeat of links and fonts
     /// ([`COPY_ALLOWANCE`]).
     copies: usize,
+    /// What is shown of each token read, when it is asked for ([`seen`]).
+    seen: Option<Seen>,
+    /// The picture of the `<img>` being read was drawn, for `seen`.
+    drew: Option<Drew>,
+    /// The pictures written into the message are counted as the pane counts them, not decoded
+    /// (a `seen` that doesn't decode).
+    count_only: bool,
+    /// A picture drawn from a `cid:` address is read as the mark the composer's text puts in its
+    /// place, a character of text, not a picture block ([`Record::Composer`]).
+    stand_in: bool,
+    /// The text the `<img>` tag being read is read as, in its place ([`parse_text_in_place`]).
+    in_place: Option<String>,
+    /// A read with texts in place of tags ([`parse_text_in_place`]): [`STAND_IN`] is put only
+    /// while one of them is (`marking`), never for the HTML's own text.
+    marks: bool,
+    marking: bool,
+    /// How many times a token has put something into the blocks so far, for [`Seen::put`].
+    put: usize,
+    /// How many tokens read so far were not shown (but blank text linked to nothing), for
+    /// [`Seen::unshown_cell`].
+    unshown: usize,
+    /// [`Seen::looks`] are recorded.
+    looks: bool,
+    /// The spans of the block being read, as the tokens that put them and their format's key,
+    /// until the block is made ([`Seen::looks`]); and the token and span last noted there, with
+    /// that span's look.
+    pending: Vec<(usize, LookKey)>,
+    noted: Option<(usize, usize, LookKey)>,
+    /// Where in `seen` the written-out marker being read starts; once read, there and the
+    /// marker the pane makes of it, until its item's text shows it.
+    marker_at: Option<usize>,
+    marker_due: Option<(usize, String)>,
+    /// Open `<svg>` and `<math>`, whose `<template>` is none (foreign content, as in a browser):
+    /// for each, how many nodes were open when it was (so that it ends with what holds it), and
+    /// whether it is a `<math>`.
+    foreign: Vec<(usize, bool)>,
 }
 
 impl Builder {
@@ -697,6 +1326,11 @@ impl Builder {
             spans: Vec::new(),
             kind: BlockKind::Paragraph,
             align: Align::Left,
+            align_from: AlignFrom::Nothing,
+            dir: Dir::Ltr,
+            in_item: false,
+            in_which: 0,
+            items: 0,
             line_height: None,
             block_line_height: None,
             inline_line_height: None,
@@ -709,6 +1343,7 @@ impl Builder {
             hidden: 0,
             unseen: None,
             own_link: None,
+            compose_tables: ComposeTables::Off,
             unseen_gap: false,
             implied: 0,
             quote: 0,
@@ -728,10 +1363,52 @@ impl Builder {
             decode,
             budget: Budget::default(),
             copies: COPY_FLOOR,
+            seen: None,
+            drew: None,
+            count_only: false,
+            stand_in: false,
+            in_place: None,
+            marks: false,
+            marking: false,
+            put: 0,
+            unshown: 0,
+            looks: false,
+            pending: Vec::new(),
+            noted: None,
+            marker_at: None,
+            marker_due: None,
+            foreign: Vec::new(),
         }
     }
 
     fn token(&mut self, token: Token<'_>) {
+        // (What is left out of the pane: everything while an element around it is hidden or a
+        // `<template>` is open, and text too small to read.)
+        let text = matches!(token, Token::Text(_));
+        let shown = text && self.hidden == 0 && self.template == 0 && !self.style().tiny;
+        let capture = self.capture;
+        let put = self.put;
+        // (Blank text, a no-break space, linked to nothing hides nothing: a spacer cell's.)
+        let blank = self.seen.is_some() && matches!(&token, Token::Text(raw) if unescape(raw).chars().all(is_blank)) && self.style().link.is_none();
+        self.token_read(token);
+        let Some(seen) = self.seen.as_mut() else { return };
+        let at = seen.shown.len();
+        let shown = if text { shown } else { self.hidden == 0 && self.template == 0 };
+        seen.shown.push(shown);
+        seen.put.push(self.put != put);
+        if !shown && !blank {
+            self.unshown = self.unshown.saturating_add(1);
+        }
+        if let Some(drew) = self.drew.take() {
+            seen.drawn.push((at, drew));
+        }
+        // A written-out marker in nothing else hidden starts here.
+        if capture == 0 && self.capture > 0 && self.hidden == self.capture && self.template == 0 {
+            self.marker_at = Some(at);
+        }
+    }
+
+    fn token_read(&mut self, token: Token<'_>) {
         match token {
             Token::Text(text) => {
                 if self.template == 0 {
@@ -741,25 +1418,63 @@ impl Builder {
             Token::Open(tag) => {
                 self.pre_start = false;
                 self.note_boundary(&tag.name);
-                if tag.name == "template" {
+                // A template counts while it is what leaves its content out: not inside SVG or
+                // MathML, where it is no template, nor inside what is hidden already, which ends
+                // where it would have ended without it. (An SVG or MathML element ends with what
+                // holds it, if not before.)
+                let open = self.nodes.len();
+                self.foreign.retain(|(at, _)| *at <= open);
+                // (An HTML element that can't be in SVG or MathML ends them, as in a browser.)
+                if breaks_out_of_foreign(&tag) {
+                    self.foreign.clear();
+                }
+                if tag.name == "template" && (self.template > 0 || (self.hidden == 0 && self.foreign.is_empty())) {
                     self.template = self.template.saturating_add(1);
                 } else if self.template == 0 {
+                    if matches!(tag.name.as_str(), "svg" | "math") && !tag.self_closing && self.foreign.len() < MAX_FOREIGN {
+                        self.foreign.push((open, tag.name == "math"));
+                    }
                     self.open(&tag);
                 }
             }
             Token::Close(name) => {
                 self.pre_start = false;
                 self.note_boundary(&name);
-                if name == "template" {
-                    self.template = self.template.saturating_sub(1);
+                if name == "template" && self.template > 0 {
+                    self.template -= 1;
                 } else if self.template == 0 {
+                    // (`</svg>` ends the innermost SVG element and what is open inside it; `</p>`
+                    // and `</br>` end them all, as in a browser. lean: inside `<foreignObject>`,
+                    // `<desc>` or `<title>` an HTML element ends them too, where a browser keeps
+                    // them open: the pane then takes a `<template>` after for one, and shows less.)
+                    if matches!(name.as_str(), "p" | "br") {
+                        self.foreign.clear();
+                    } else if matches!(name.as_str(), "svg" | "math")
+                        && let Some(at) = self.foreign.iter().rposition(|(_, math)| *math == (name == "math"))
+                    {
+                        self.foreign.truncate(at);
+                    }
                     self.end(&name);
                 }
             }
         }
     }
 
-    fn finish(mut self) -> Vec<Block> {
+    /// The spans read so far make no block: their looks are not noted.
+    fn forget_looks(&mut self) {
+        self.pending.clear();
+        self.noted = None;
+    }
+
+    /// The read stops short of the end ([`Seen::stopped`]).
+    fn stop(&mut self) {
+        if let Some(seen) = self.seen.as_mut() {
+            seen.stopped = true;
+        }
+    }
+
+    /// The blocks read, and what was recorded of them ([`Seen`]), once what is still open ends.
+    fn finish(mut self) -> (Vec<Block>, Option<Seen>) {
         self.flush();
         while let Some(node) = self.nodes.pop() {
             self.leave(node);
@@ -769,7 +1484,7 @@ impl Builder {
         while let Some(frame) = self.frames.pop() {
             self.root.blocks.extend(frame.blocks);
         }
-        self.root.blocks
+        (self.root.blocks, self.seen)
     }
 
     fn frame(&mut self) -> &mut Frame {
@@ -786,11 +1501,11 @@ impl Builder {
         }
     }
 
-    /// The alignment of text or a picture that starts here. One written in a table or a row
-    /// outside its cells (bare, or in an element there that doesn't align it) stands before the
-    /// table, as in a browser, aligned as what is round the table is (a table starts again at
-    /// the left from some alignments: [`Style::align_attr`]).
-    fn loose_align(&self) -> Align {
+    /// The style whose alignment and direction text or a picture that starts here takes. One
+    /// written in a table or a row outside its cells (bare, or in an element there that doesn't
+    /// align it) stands before the table, as in a browser, aligned as what is round the table is
+    /// (a table starts again at the left from some alignments: [`Style::align_attr`]).
+    fn loose_style(&self) -> &Style {
         for (i, node) in self.nodes.iter().enumerate().rev() {
             match node.kind {
                 // (A table too deep to be laid out holds its cells' content itself.)
@@ -798,13 +1513,13 @@ impl Builder {
                 Kind::Table(ref t) if t.flat => break,
                 Kind::Table(_) | Kind::Row(_) => {
                     let table = self.nodes.get(..=i).and_then(|below| below.iter().rposition(|n| matches!(n.kind, Kind::Table(_))));
-                    return table.and_then(|t| self.nodes.get(..t)).and_then(<[Node]>::last).map_or(&self.base, |n| &n.style).align;
+                    return table.and_then(|t| self.nodes.get(..t)).and_then(<[Node]>::last).map_or(&self.base, |n| &n.style);
                 }
                 _ if node.delta.align.is_some() => break,
                 _ => {}
             }
         }
-        self.style().align
+        self.style()
     }
 
     // ---- text ----
@@ -863,6 +1578,17 @@ impl Builder {
             return;
         }
         if self.style().tiny {
+            // (White space alone draws no line in a browser; a no-break space does.)
+            if self.style().tiny_some && unescape(raw).chars().any(|c| !c.is_ascii_whitespace()) {
+                // (The cell it is in is a divider of a pixel, when it holds nothing else.)
+                let cell = self.nodes.iter_mut().rev().take_while(|n| !matches!(n.kind, Kind::Table(_))).find_map(|n| match &mut n.kind {
+                    Kind::Cell(cell) => Some(cell),
+                    _ => None,
+                });
+                if let Some(cell) = cell {
+                    cell.faint = true;
+                }
+            }
             self.note_unseen(raw);
             return;
         }
@@ -906,11 +1632,22 @@ impl Builder {
 
     /// One visible character of the current block.
     fn push(&mut self, c: char) {
+        // (A text read in place of a tag puts the only ones, `marks`.)
+        if c == STAND_IN && self.marks && !self.marking {
+            return;
+        }
         if self.spans.is_empty() {
             self.settle();
             self.kind = if self.pre > 0 {
                 BlockKind::Preformatted
             } else if let Some(item) = self.item.take() {
+                // (Its written-out marker is shown with it, as the pane makes it.)
+                if let (Some(seen), Some((at, marker))) = (self.seen.as_mut(), self.marker_due.take()) {
+                    if let Some(shown) = seen.shown.get_mut(at) {
+                        *shown = true;
+                    }
+                    seen.after.push((at, marker));
+                }
                 item
             } else if let Some(level) = self.heading {
                 BlockKind::Heading(level)
@@ -920,7 +1657,10 @@ impl Builder {
             } else {
                 BlockKind::Paragraph
             };
-            self.align = self.loose_align();
+            let loose = self.loose_style();
+            (self.align, self.align_from, self.dir) = (loose.align, loose.align_from, loose.dir);
+            self.in_item = matches!(self.kind, BlockKind::ListItem { .. }) || self.inside_item();
+            self.in_which = self.which_item();
             self.start_line_height();
             self.fresh = true;
         }
@@ -945,6 +1685,25 @@ impl Builder {
             _ => self.spans.push(style.span_within(c.to_string(), &mut self.copies)),
         }
         self.fresh = false;
+        if !is_blank(c) {
+            self.put = self.put.saturating_add(1);
+        }
+        // (A link on white space is a link too.)
+        if let (Some(seen), Some(link)) = (self.seen.as_mut(), self.spans.last().and_then(|span| span.link.as_ref())) {
+            put_link(seen, link);
+        }
+        if let (Some(seen), true) = (self.seen.as_ref(), self.looks) {
+            let (at, index) = (seen.shown.len(), self.spans.len());
+            let noted = self.noted.as_ref().filter(|noted| noted.1 == index);
+            if noted.is_none_or(|noted| noted.0 != at)
+                && let Some(span) = self.spans.last()
+            {
+                // (The same span read on into another token has the same look.)
+                let look = noted.map_or_else(|| span_key(span), |noted| Rc::clone(&noted.2));
+                self.pending.push((at, Rc::clone(&look)));
+                self.noted = Some((at, index, look));
+            }
+        }
     }
 
     /// Use an inline line height for a self-contained run such as a newsletter button.
@@ -986,6 +1745,7 @@ impl Builder {
             last.text.truncate(kept);
             if last.text.is_empty() {
                 self.spans.pop();
+                self.noted = None;
                 self.fresh = true;
             }
         }
@@ -1005,6 +1765,7 @@ impl Builder {
                 break;
             }
             self.spans.pop();
+            self.noted = None;
             self.fresh = true;
         }
         breaks
@@ -1025,6 +1786,16 @@ impl Builder {
         if self.hidden == 0 && px > 0 {
             let frame = self.frame();
             frame.gap = frame.gap.max(px.min(MAX_BOX_PX));
+        }
+    }
+
+    /// Room that adds to the room already asked for above the next block: a spacer row is as tall
+    /// as its padding, and two of them are as tall as both.
+    fn add_gap(&mut self, px: u8) {
+        if self.hidden == 0 && px > 0 {
+            let frame = self.frame();
+            frame.gap = frame.gap.saturating_add(px).min(MAX_BOX_PX);
+            frame.spacer = frame.spacer.saturating_add(px).min(MAX_BOX_PX);
         }
     }
 
@@ -1049,6 +1820,7 @@ impl Builder {
         let spans = std::mem::take(&mut self.spans);
         let kind = std::mem::replace(&mut self.kind, BlockKind::Paragraph);
         if spans.iter().all(|s| s.text.chars().all(is_blank)) {
+            self.forget_looks();
             // A paragraph that holds only a no-break space is how mail programs write an empty
             // line; but the spaces between two pictures in a line only part them.
             if !self.after_picture {
@@ -1071,7 +1843,21 @@ impl Builder {
                 }
             }
         }
-        let block = Block { quote: self.quote_depth(), align: self.align, beside, line_height: self.line_height, ..Block::new(kind, spans) };
+        // Text in the line of a picture stays in that line, at the picture's side, unless the
+        // message says which way it reads.
+        let dir = if beside && self.dir == Dir::Auto { Dir::Ltr } else { self.dir };
+        let rtl = bidi::rtl(dir, spans.iter().flat_map(|s| s.text.chars()));
+        let align = bidi::placed(self.align, self.align_from, rtl);
+        let block = Block {
+            quote: self.quote_depth(),
+            align,
+            rtl,
+            beside,
+            in_item: self.in_item,
+            item: self.in_which,
+            line_height: self.line_height,
+            ..Block::new(kind, spans)
+        };
         self.emit(block, false);
         // `text<br><br>` ends with an empty line.
         if !pre && breaks >= 2 {
@@ -1083,6 +1869,7 @@ impl Builder {
     /// `forced`: they hold blocks that were counted already, and must not be lost at the cap.
     fn emit(&mut self, mut block: Block, forced: bool) {
         if self.count >= MAX_BLOCKS && !forced {
+            self.stop();
             return;
         }
         self.count = self.count.saturating_add(1);
@@ -1092,10 +1879,42 @@ impl Builder {
         block.gap = if frame.blocks.is_empty() { 0 } else { frame.gap };
         frame.space = 0;
         frame.gap = 0;
+        frame.spacer = 0;
         frame.blocks.push(block);
         let inset = self.inset_now();
         if let Some(block) = self.frame().blocks.last_mut() {
             block.inset = [block.inset[0].saturating_add(inset[0]), block.inset[1].saturating_add(inset[1])];
+        }
+        self.note_looks();
+    }
+
+    /// The looks of the block just made, for each token that put it ([`Seen::looks`]): the
+    /// spans read for it, or, for a block of its own (a picture, a rule), the token being read.
+    /// (A table's blocks were noted when they were made.)
+    fn note_looks(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        self.noted = None;
+        let Some(at) = self.seen.as_ref().map(|seen| seen.shown.len()).filter(|_| self.looks) else { return };
+        let Some(block) = self.frames.last().unwrap_or(&self.root).blocks.last() else { return };
+        if matches!(block.kind, BlockKind::Table(_)) {
+            return;
+        }
+        let key = block_key(block);
+        let looks: Vec<(usize, LookKey, LookKey)> = if pending.is_empty() {
+            let mut spans = Vec::new();
+            for span in &block.spans {
+                key_span(&mut spans, span);
+            }
+            vec![(at, spans.into(), key)]
+        } else {
+            pending.into_iter().map(|(at, span)| (at, span, Rc::clone(&key))).collect()
+        };
+        if let Some(seen) = self.seen.as_mut() {
+            for look in looks {
+                if seen.looks.last() != Some(&look) {
+                    seen.looks.push(look);
+                }
+            }
         }
     }
 
@@ -1103,10 +1922,15 @@ impl Builder {
     ///
     /// The room a cell had inside (`padding`) is kept as far as a flow of blocks can: above the
     /// first block, below the last, and to the left and right of all of them.
-    fn splice(&mut self, blocks: Vec<Block>, padding: Option<Insets>) {
+    fn splice(&mut self, blocks: Vec<Block>, padding: Option<Insets>, room_below: u8) {
         let quote = self.quote_depth();
-        let pad = padding.unwrap_or_default();
+        let mut pad = padding.unwrap_or_default();
+        pad.bottom = pad.bottom.saturating_add(room_below).min(MAX_BOX_PX);
         let inset = self.inset_now();
+        if blocks.is_empty() {
+            self.add_gap(pad.top.saturating_add(pad.bottom));
+            return;
+        }
         let frame = self.frame();
         for (i, mut block) in blocks.into_iter().enumerate() {
             if i == 0 {
@@ -1114,6 +1938,7 @@ impl Builder {
                 block.gap = if frame.blocks.is_empty() { 0 } else { block.gap.max(frame.gap).max(pad.top) };
                 frame.space = 0;
                 frame.gap = 0;
+                frame.spacer = 0;
             }
             block.quote = block.quote.saturating_add(quote);
             block.inset =
@@ -1121,6 +1946,10 @@ impl Builder {
             frame.blocks.push(block);
         }
         self.want_gap(pad.bottom);
+        // (Spacer room is still spacer room a table further out: kept if no block follows.)
+        if self.hidden == 0 {
+            self.frame().spacer = room_below;
+        }
     }
 
     /// The room blocks made now stand in from the sides, from the elements that are open.
@@ -1138,16 +1967,117 @@ impl Builder {
         }
         self.flush();
         self.settle();
-        let block = Block { quote: self.quote_depth(), line, ..Block::new(BlockKind::Rule, Vec::new()) };
+        let leads = match self.pending_item() {
+            Some(BlockKind::ListItem { marker, depth }) => Some((marker.clone(), *depth)),
+            _ => None,
+        };
+        let block = Block {
+            quote: self.quote_depth(),
+            in_item: self.inside_item(),
+            line,
+            item: self.which_item(),
+            leads,
+            ..Block::new(BlockKind::Rule, Vec::new())
+        };
         self.emit(block, false);
+        self.put = self.put.saturating_add(1);
+    }
+
+    /// The picture behind an element (#601), when it may have one: what its style says, else its
+    /// `background` attribute where `attribute` (a table, a cell, the body), as written for one
+    /// written into the message (`data:`), else a `cid:` address (one attached to the message).
+    /// An address on the web is none: such a picture is never used, so never asked for. None for
+    /// an element that is hidden or inside one that is (what is not shown is never asked for),
+    /// and none for one that says it is 2 pixels or less across or high: a tracking pixel, as
+    /// such an `<img>` is. Nothing is decoded here ([`Builder::bg_picture`]).
+    fn bg_source(&self, tag: &Tag<'_>, css: &Css, attribute: bool) -> Option<String> {
+        if self.hidden > 0 || css.hidden || tag.has("hidden") {
+            return None;
+        }
+        // (Any size it is given, by an attribute or a style, as for an `<img>`: a style of 1 px
+        // beside an attribute of 100 still says it is a pixel.)
+        let px = |name: &str| tag.attr(name).and_then(|v| style::attr_px(&v));
+        let tiny = |v: Option<f32>| v.is_some_and(|v| v <= 2.0);
+        if tiny(px("width")) || tiny(px("height")) || tiny(css.width) || tiny(css.height) {
+            return None;
+        }
+        let raw = match &css.bg.image {
+            Some(image) => image.clone(),
+            None if attribute => tag.attr("background"),
+            None => None,
+        }?;
+        if data::is_data(&raw) { Some(raw) } else { bg_url(raw) }
+    }
+
+    /// The picture behind a box that is shown, from what [`Builder::bg_source`] gave: one attached
+    /// to the message kept by its address; one written into it decoded within the caps the
+    /// message's pictures share, and no picture when it can't be. For a table or a cell use
+    /// [`Builder::bg_pending`] and [`Builder::bg_decoded`] instead, which decode only for a box
+    /// that is kept.
+    fn bg_picture(&mut self, source: Option<String>, css: &Css) -> Option<Box<BgPicture>> {
+        let pending = Self::bg_pending(source, css);
+        self.bg_decoded(pending)
+    }
+
+    /// The picture behind a box as far as it is known before it is known that the box stays: a
+    /// picture written into the message is not yet decoded (`data` is `None` and `src` is all of
+    /// it), as that takes from the budget every picture of the message shares.
+    fn bg_pending(source: Option<String>, css: &Css) -> Option<Box<BgPicture>> {
+        let bg = &css.bg;
+        Some(Box::new(BgPicture {
+            src: source?,
+            data: None,
+            repeat: bg.repeat.unwrap_or_default(),
+            position: bg.position.unwrap_or_default(),
+            size: bg.size.unwrap_or_default(),
+        }))
+    }
+
+    /// What [`Builder::bg_pending`] made, for a box that is kept: a picture written into the
+    /// message is decoded now, and is no picture when it can't be.
+    fn bg_decoded(&mut self, pending: Option<Box<BgPicture>>) -> Option<Box<BgPicture>> {
+        let mut picture = pending?;
+        if data::is_data(&picture.src) && picture.data.is_none() {
+            if self.count_only {
+                // (Counted only: kept when taken, whether its bytes are a picture or not.)
+                let (src, taken) = data::counted(&picture.src, &mut self.budget);
+                picture.src = src;
+                return taken.then_some(picture);
+            }
+            let (src, data) = data::picture(&picture.src, self.decode, &mut self.budget);
+            picture.src = src;
+            // A drawing (#565) is shown as a picture of an `<img>` only, not behind a box (#601).
+            picture.data = Some(data.filter(|p| !data::looks_like_svg(&p.0))?);
+        }
+        Some(picture)
     }
 
     fn image(&mut self, tag: &Tag<'_>) {
+        let in_place = self.in_place.take();
         if self.hidden > 0 {
             return;
         }
         let css = css_of(tag);
+        if let Some(text) = in_place {
+            // Read as text where it stands, whatever its size ([`parse_text_in_place`]), unless it
+            // hides itself; text too small to read leaves it out, as it leaves out any text.
+            if !hides(tag, &css) {
+                self.marking = true;
+                self.text(&text);
+                self.marking = false;
+            }
+            return;
+        }
         if left_out(tag, &css) {
+            if let Some(seen) = self.seen.as_mut()
+                && !hides(tag, &css)
+                && let Some(src) = tag.attr("src").filter(|src| crate::is_cid(src)).and_then(|src| picture_url(Some(src)))
+            {
+                seen.spacers.push(src);
+            }
+            if !hides(tag, &css) {
+                self.note_img(true);
+            }
             return;
         }
         self.took = self.took.saturating_add(1);
@@ -1156,11 +2086,28 @@ impl Builder {
         let alt = tag.attr("alt").unwrap_or_default();
         let alt: String = alt.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).collect();
         let raw = tag.attr("src");
+        let mut taken = true;
         let picture = match raw.as_deref().filter(|src| data::is_data(src)) {
-            Some(written) => Some(data::picture(written, self.decode, &mut self.budget)),
+            Some(written) if self.count_only => {
+                let (src, counted) = data::counted(written, &mut self.budget);
+                taken = counted;
+                Some((src, None))
+            }
+            Some(written) => {
+                let (src, took, data) = data::picture_taken(written, self.decode, &mut self.budget);
+                taken = took;
+                Some((src, data))
+            }
             None => picture_url(raw).map(|src| (src, None)),
         };
         match picture {
+            Some((src, _)) if self.stand_in && is_cid(&src) => {
+                // (Text too small to read leaves the mark out, as it leaves the composer's out.)
+                self.note_img(false);
+                if !self.style().tiny {
+                    self.push(STAND_IN);
+                }
+            }
             Some((src, data)) => {
                 // Text in the line before it, or a picture with nothing but spaces since: the
                 // picture stands in that line.
@@ -1181,18 +2128,37 @@ impl Builder {
                 } else {
                     None
                 };
+                let drew = self.seen.is_some().then(|| Drew { taken, picture: data.clone() });
                 let kind = BlockKind::Image { src, width, height, link, data };
                 let count = self.frame().blocks.len();
+                // A picture where the message says its text reads from the right stands where
+                // that text does, so that it and the text beside it keep to one line.
+                let loose = self.loose_style();
+                let align = if css.centred() { Align::Center } else { bidi::placed(loose.align, loose.align_from, loose.dir == Dir::Rtl) };
                 let block = Block {
                     quote: self.quote_depth(),
-                    align: if css.centred() { Align::Center } else { self.loose_align() },
+                    align,
+                    rtl: loose.dir == Dir::Rtl,
                     beside,
+                    in_item: self.inside_item(),
                     image_padding: css.padding_insets().filter(|padding| padding.any()),
                     ..Block::new(kind, spans)
                 };
                 self.emit(block, false);
-                // (Only when it was added: past the cap there is no line to go on.)
+                // (Only when it was added: past the cap there is no line to go on, and no picture.)
                 self.after_picture = self.frame().blocks.len() > count;
+                if self.after_picture {
+                    self.note_img(false);
+                    self.drew = drew;
+                    self.put = self.put.saturating_add(1);
+                    let link = self.frame().blocks.last().and_then(|b| match &b.kind {
+                        BlockKind::Image { link, .. } => link.clone(),
+                        _ => None,
+                    });
+                    if let (Some(seen), Some(link)) = (self.seen.as_mut(), link) {
+                        put_link(seen, &link);
+                    }
+                }
             }
             // No picture to load: its description is all there is, where text can be read.
             None if self.style().tiny => {}
@@ -1201,6 +2167,19 @@ impl Builder {
                     if c == ' ' { self.space() } else { self.push(c) }
                 }
             }
+        }
+    }
+
+    /// The `<img>` being read is one a picture of the composer's text may stand for
+    /// ([`Seen::imgs`]): drawn, or left out for its size alone (`small`). Noted only in the
+    /// composer's read of such a text ([`Record::Composer`]).
+    fn note_img(&mut self, small: bool) {
+        if !self.stand_in || self.style().tiny {
+            return;
+        }
+        if let Some(seen) = self.seen.as_mut() {
+            let at = seen.shown.len();
+            seen.imgs.push((at, small));
         }
     }
 
@@ -1238,18 +2217,22 @@ impl Builder {
 
     /// Keep the composer's original cap when no pictures are being decoded.
     fn max_font_px(&self) -> u8 {
-        if self.decode { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
+        if self.decode || self.count_only { crate::MAX_FONT_PX } else { MAX_PASTE_FONT_PX }
     }
 
     /// Close the node at `index` and what is open inside it. Formatting elements opened inside
     /// stay open, as in a browser (`<p><b>a</p><p>b</b>` is bold twice), unless `all` is set (the
     /// end of a table cell ends everything in it).
     fn close_at(&mut self, index: usize, all: bool) {
+        self.close_at_retaining(index, |kind| !all && matches!(kind, Kind::Format));
+    }
+
+    fn close_at_retaining(&mut self, index: usize, retain: impl Fn(&Kind) -> bool) {
         let mut kept = Vec::new();
         while self.nodes.len() > index {
             let Some(node) = self.nodes.pop() else { break };
             let target = self.nodes.len() == index;
-            if !all && !target && !node.hidden && matches!(node.kind, Kind::Format) {
+            if !target && !node.hidden && retain(&node.kind) {
                 kept.push(node);
             } else {
                 self.leave(node);
@@ -1262,16 +2245,56 @@ impl Builder {
     }
 
     /// The nearest open node that `wanted` accepts, looking no further out than one `barrier` accepts.
-    fn find(&self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Kind) -> bool) -> Option<usize> {
+    fn find(&self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Node) -> bool) -> Option<usize> {
         for (i, node) in self.nodes.iter().enumerate().rev() {
             if wanted(node) {
                 return Some(i);
             }
-            if barrier(&node.kind) {
+            if barrier(node) {
                 return None;
             }
         }
         None
+    }
+
+    /// Find an open element, settling a cell-less implied table if it is the only
+    /// barrier. Leave unmatched lookups and real tables alone.
+    fn find_end(&mut self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Kind) -> bool) -> Option<usize> {
+        self.find_end_if(wanted, |node| barrier(&node.kind), |_| true)
+    }
+
+    /// Apply the extra condition to the nearest match before settling a table.
+    fn find_end_if(&mut self, wanted: impl Fn(&Node) -> bool, barrier: impl Fn(&Node) -> bool, accepts: impl Fn(&Node) -> bool) -> Option<usize> {
+        let accepted = |builder: &Self, index| builder.nodes.get(index).is_some_and(&accepts);
+        if let Some(index) = self.find(&wanted, &barrier) {
+            return accepted(self, index).then_some(index);
+        }
+        let table = self.settle_index()?;
+        // A CSS-implied grid still holds its row's styles. Closing it here
+        // could reveal content that the row leaves out.
+        if matches!(&self.nodes.get(table)?.kind, Kind::Table(grid) if grid.css_implied)
+            || self.nodes.iter().skip(table + 1).any(|node| matches!(node.kind, Kind::Row(_)) && !matches!(node.name, "" | "tr"))
+        {
+            return None;
+        }
+        // Look at the stack as it will be after settlement, including retained
+        // elements above the table. A nearer match or barrier still takes precedence.
+        let (index, after) = self
+            .nodes
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|&(index, node)| index < table || (index > table && !node.hidden && Self::kept_when_settling(&node.kind)))
+            .find(|(_, node)| wanted(node) || barrier(node))?;
+        if !wanted(after) || !accepts(after) {
+            return None;
+        }
+        if index > table {
+            // The caller can close this element without ending the native row.
+            return Some(index);
+        }
+        self.settle();
+        self.find(wanted, barrier).filter(|&index| accepted(self, index))
     }
 
     /// The nearest open table.
@@ -1302,7 +2325,7 @@ impl Builder {
     fn item_depth(&self) -> Option<u8> {
         for node in self.nodes.iter().rev() {
             match &node.kind {
-                Kind::Item(depth) => return Some(*depth),
+                Kind::Item(depth, _) => return Some(*depth),
                 Kind::Cell(_) => return None,
                 Kind::Block(block) if block.boxed.is_some() => return None,
                 Kind::InlineBox(..) => return None,
@@ -1312,13 +2335,39 @@ impl Builder {
         None
     }
 
+    /// Whether a list item is open, however far inside it: in a table or a box of its own too.
+    fn inside_item(&self) -> bool {
+        self.which_item() != 0
+    }
+
+    /// The marker of the innermost list item, while none of its text has been read: with what
+    /// stands around the cell or the box being read, when the item was opened outside it.
+    fn pending_item(&self) -> Option<&BlockKind> {
+        let mut out = 0usize;
+        for node in self.nodes.iter().rev() {
+            match &node.kind {
+                Kind::Item(..) if out > 0 => return self.frames.get(self.frames.len().checked_sub(out)?)?.outer.item.as_ref(),
+                Kind::Item(..) => break,
+                Kind::Cell(_) | Kind::InlineBox(..) => out = out.saturating_add(1),
+                Kind::Block(block) if block.boxed.is_some() => out = out.saturating_add(1),
+                _ => {}
+            }
+        }
+        self.item.as_ref()
+    }
+
+    /// Which list item is open, the innermost one; 0 for none ([`Block::item`]).
+    fn which_item(&self) -> u32 {
+        self.nodes.iter().rev().find_map(|n| if let Kind::Item(_, which) = n.kind { Some(which) } else { None }).unwrap_or(0)
+    }
+
     /// Whether something open has a background of its own.
     fn tinted(&self) -> bool {
         self.nodes.iter().any(|n| match &n.kind {
-            Kind::Block(block) => block.boxed.as_ref().is_some_and(|b| b.background.is_some()),
-            Kind::Cell(cell) => cell.background.is_some(),
+            Kind::Block(block) => block.boxed.as_ref().is_some_and(|b| b.background.is_some() || b.bg_picture.is_some()),
+            Kind::Cell(cell) => cell.background.is_some() || cell.bg_picture.is_some(),
             Kind::Row(row) => row.background.is_some(),
-            Kind::Table(table) => table.background.is_some(),
+            Kind::Table(table) => table.background.is_some() || table.bg_picture.is_some(),
             _ => false,
         })
     }
@@ -1334,28 +2383,54 @@ impl Builder {
         })
     }
 
-    /// Text or a picture outside every cell of a table that only a stray `<tr>` or `<td>` started
-    /// ends that table: it comes after it, not before.
-    fn settle(&mut self) {
-        if self.implied == 0 {
-            return;
+    /// The implied table that the next visible content outside a cell can end.
+    fn settle_index(&self) -> Option<usize> {
+        if self.implied == 0 || self.hidden > 0 || self.template > 0 {
+            return None;
         }
-        let mut target = None;
         for (i, node) in self.nodes.iter().enumerate().rev() {
             match &node.kind {
-                Kind::Cell(_) => return,
-                Kind::Block(block) if block.boxed.is_some() => return,
-                Kind::Table(table) => {
-                    if table.implied {
-                        target = Some(i);
-                    }
-                    break;
-                }
+                Kind::Cell(_) => return None,
+                Kind::Block(block) if block.boxed.is_some() => return None,
+                Kind::Table(table) => return table.implied.then_some(i),
                 _ => {}
             }
         }
-        if let Some(index) = target {
-            self.close_at(index, true);
+        None
+    }
+
+    fn kept_when_settling(kind: &Kind) -> bool {
+        matches!(
+            kind,
+            Kind::Format | Kind::Inline | Kind::Block(_) | Kind::Quote { .. } | Kind::Pre | Kind::Heading(_) | Kind::List { .. } | Kind::Item(..)
+        )
+    }
+
+    /// Visible text or a picture outside the cells of an implied table ends it.
+    fn settle(&mut self) {
+        if let Some(index) = self.settle_index() {
+            // Keep the inline and unboxed block elements that enclose the content after the
+            // table. Their quote, preformatted mode and inset apply once the table has been emitted.
+            let (mut quote, mut pre, mut inset) = (0usize, 0usize, [0u16; 2]);
+            for node in self.nodes.iter().skip(index + 1) {
+                match &node.kind {
+                    Kind::Block(block) => {
+                        quote = quote.saturating_add(usize::from(block.quote));
+                        inset[0] = inset[0].saturating_add(u16::from(block.inset[0]));
+                        inset[1] = inset[1].saturating_add(u16::from(block.inset[1]));
+                    }
+                    Kind::Quote { .. } => quote = quote.saturating_add(1),
+                    Kind::Pre => pre = pre.saturating_add(1),
+                    _ => {}
+                }
+            }
+            self.quote = self.quote.saturating_sub(quote);
+            self.pre = self.pre.saturating_sub(pre);
+            self.inset = std::array::from_fn(|side| self.inset[side].saturating_sub(inset[side]));
+            self.close_at_retaining(index, Self::kept_when_settling);
+            self.quote = self.quote.saturating_add(quote);
+            self.pre = self.pre.saturating_add(pre);
+            self.inset = std::array::from_fn(|side| self.inset[side].saturating_add(inset[side]));
         }
     }
 
@@ -1414,13 +2489,18 @@ impl Builder {
             mso_item: std::mem::take(&mut self.mso_item),
             inset: std::mem::take(&mut self.inset),
         };
-        self.frames.push(Frame { blocks: Vec::new(), space: 0, gap: 0, after_box: None, box_space: false, outer });
+        self.frames.push(Frame { blocks: Vec::new(), space: 0, gap: 0, spacer: 0, after_box: None, box_space: false, outer });
     }
 
     /// The blocks collected since [`Builder::enter_frame`].
     fn exit_frame(&mut self) -> Vec<Block> {
+        self.exit_frame_spaced().0
+    }
+
+    /// The blocks collected since [`Builder::enter_frame`], and the room of spacer rows after them.
+    fn exit_frame_spaced(&mut self) -> (Vec<Block>, u8) {
         self.flush();
-        let Some(frame) = self.frames.pop() else { return Vec::new() };
+        let Some(frame) = self.frames.pop() else { return (Vec::new(), 0) };
         self.quote = frame.outer.quote;
         self.lists = frame.outer.lists;
         self.pre = frame.outer.pre;
@@ -1428,7 +2508,7 @@ impl Builder {
         self.item = frame.outer.item;
         self.mso_item = frame.outer.mso_item;
         self.inset = frame.outer.inset;
-        frame.blocks
+        (frame.blocks, frame.spacer)
     }
 
     fn leave(&mut self, node: Node) {
@@ -1440,10 +2520,18 @@ impl Builder {
             Kind::Marker => {
                 self.capture = self.capture.saturating_sub(1);
                 if self.capture == 0 {
+                    let at = self.marker_at.take();
+                    self.marker_due = None;
                     if self.mso_item
                         && let Some(BlockKind::ListItem { marker, .. }) = &mut self.item
                     {
                         *marker = written_marker(&self.marker);
+                        let shown = match marker {
+                            Marker::Number(n) => format!("{n}."),
+                            Marker::Label(label) => label.clone(),
+                            Marker::Bullet | Marker::None => "\u{2022}".to_string(),
+                        };
+                        self.marker_due = at.map(|at| (at, format!("{shown}\u{a0}")));
                     }
                     self.marker.clear();
                 }
@@ -1452,6 +2540,7 @@ impl Builder {
                 self.flush();
                 if block.mso {
                     self.item = None;
+                    self.marker_due = None;
                     self.mso_item = false;
                 }
                 if let Some(boxed) = block.boxed {
@@ -1481,9 +2570,10 @@ impl Builder {
                     self.want_space(1);
                 }
             }
-            Kind::Item(_) => {
+            Kind::Item(..) => {
                 self.flush();
                 self.item = None;
+                self.marker_due = None;
             }
             Kind::Quote { margin } => {
                 self.flush();
@@ -1507,11 +2597,20 @@ impl Builder {
             }
             Kind::Table(table) => {
                 self.flush();
+                let below = table.gap_below;
                 if table.implied {
                     self.implied = self.implied.saturating_sub(1);
+                    let frame = self.frame();
+                    let after = (frame.space, frame.gap, frame.spacer);
+                    (frame.space, frame.gap, frame.spacer) = table.before;
+                    self.end_table(*table);
+                    let frame = self.frame();
+                    frame.space = frame.space.max(after.0);
+                    frame.gap = frame.gap.max(after.1);
+                    frame.spacer = frame.spacer.max(after.2);
+                } else {
+                    self.end_table(*table);
                 }
-                let below = table.gap_below;
-                self.end_table(*table);
                 self.want_gap(below);
             }
             Kind::Row(row) => {
@@ -1519,8 +2618,19 @@ impl Builder {
                 self.end_row(row);
             }
             Kind::CssTableOverflow => self.flush(),
-            Kind::Cell(cell) => {
-                let blocks = self.exit_frame();
+            Kind::Cell(mut cell) => {
+                let (blocks, spacer) = self.exit_frame_spaced();
+                // (Spacer rows at the foot of a cell keep their room below what it holds; a cell of
+                // nothing but them is a spacer of that room.)
+                if spacer > 0 && blocks.is_empty() {
+                    let mut padding = cell.padding.unwrap_or_default();
+                    padding.bottom = padding.bottom.saturating_add(spacer).min(MAX_BOX_PX);
+                    cell.padding = Some(padding);
+                    cell.padded = true;
+                } else {
+                    let said = cell.padding.map_or(0, |p| p.bottom);
+                    cell.room_below = spacer.min(MAX_BOX_PX.saturating_sub(said));
+                }
                 self.end_cell(cell, blocks);
             }
         }
@@ -1530,10 +2640,12 @@ impl Builder {
 
     /// A block with a background or a frame of its own: one cell as wide as there is room.
     fn end_box(&mut self, boxed: BoxBuild, blocks: Vec<Block>) {
-        if blocks.is_empty() {
-            return;
-        }
-        let cell = Cell { blocks, background: boxed.background, padding: boxed.padding, radius: boxed.radius, ..Cell::default() };
+        let (blocks, padding) = match boxed.bar {
+            Some(height) if blank(&blocks) => (Vec::new(), bar(boxed.padding, height)),
+            _ if blocks.is_empty() => return,
+            _ => (blocks, boxed.padding),
+        };
+        let cell = Cell { blocks, background: boxed.background, padding, radius: boxed.radius, bg_picture: boxed.bg_picture, ..Cell::default() };
         let table = Table {
             rows: vec![Row { cells: vec![cell] }],
             columns: 1,
@@ -1556,7 +2668,8 @@ impl Builder {
         let table = Table { spaced, ..table };
         // (The margins of a box on a line are the table's own: the line is placed as a whole.)
         let inset = if boxed.inline { [0, 0] } else { boxed.margin };
-        let block = Block { quote: self.quote_depth(), align, beside, inset, ..Block::new(BlockKind::Table(table), Vec::new()) };
+        let block =
+            Block { quote: self.quote_depth(), align, beside, in_item: self.inside_item(), inset, ..Block::new(BlockKind::Table(table), Vec::new()) };
         self.emit(block, true);
         let frame = self.frame();
         frame.after_box = boxed.inline.then_some(boxed.parent);
@@ -1564,6 +2677,23 @@ impl Builder {
     }
 
     fn end_cell(&mut self, cell: CellBuild, blocks: Vec<Block>) {
+        if cell.gone {
+            return;
+        }
+        let faint = cell.faint;
+        // (What of it isn't shown, in a grid kept for the composer, gives the pane's read instead.)
+        let grid = self.nodes.iter().rev().find_map(|n| match &n.kind {
+            Kind::Table(table) => Some(table.compose_grid),
+            _ => None,
+        }) == Some(true);
+        // (A cell hidden in its place, or one of text too small, holds a token not shown: its own
+        // tag or its text.)
+        let unshown = grid && self.unshown != cell.unshown_at;
+        let (blocks, padding) = match cell.bar {
+            Some(height) if blank(&blocks) => (Vec::new(), bar(cell.padding, height)),
+            _ => (blocks, cell.padding),
+        };
+        let spacer = cell.padded && blocks.is_empty();
         let cell = Cell {
             blocks,
             header: cell.header,
@@ -1573,14 +2703,37 @@ impl Builder {
             width: cell.width,
             border: cell.border,
             lines: cell.lines,
-            padding: cell.padding,
+            padding,
             radius: cell.radius,
             valign: cell.valign,
+            bg_picture: cell.bg_picture,
+            held: cell.held,
+            spacer,
+            room_below: cell.room_below,
         };
         // Its row is the nearest one, this side of the table.
         for node in self.nodes.iter_mut().rev() {
             match &mut node.kind {
                 Kind::Row(row) => {
+                    if unshown
+                        && !row.gone
+                        && let Some(seen) = self.seen.as_mut()
+                    {
+                        seen.unshown_cell = true;
+                    }
+                    let mut cell = cell;
+                    // A cell of colour that holds nothing but text too small to keep, and is given
+                    // no room, is a divider: a pixel, as a browser draws it. (Nothing at all in it,
+                    // or text of no size, is nothing.)
+                    if faint
+                        && cell.blocks.is_empty()
+                        && cell.background.or(row.background).is_some()
+                        && let Some(pad) = cell.padding.as_mut()
+                        && pad.top == 0
+                        && pad.bottom == 0
+                    {
+                        pad.top = 1;
+                    }
                     row.cells.push(cell);
                     return;
                 }
@@ -1588,42 +2741,79 @@ impl Builder {
                 _ => {}
             }
         }
-        self.splice(cell.blocks, cell.padding);
+        self.splice(cell.blocks, cell.padding, cell.room_below);
     }
 
     fn end_row(&mut self, row: RowBuild) {
-        let mut cells = row.cells;
-        for cell in &mut cells {
-            cell.background = cell.background.or(row.background);
-        }
-        if cells.is_empty() {
+        // (A row that is not there shows nothing, not even its place in a grid kept for the
+        // composer; one hidden in its place keeps it, its cells held.)
+        if row.gone {
             return;
+        }
+        let mut cells = row.cells;
+        for cell in cells.iter_mut().filter(|c| !c.held) {
+            cell.background = cell.background.or(row.background);
         }
         let table = self.nodes.iter_mut().rev().find_map(|n| match &mut n.kind {
             Kind::Table(table) => Some(table),
             _ => None,
         });
         if let Some(table) = table {
-            table.rows.push(Row { cells });
+            // (A grid row of no cells is one only under a cell that spans into it.)
+            if cells.is_empty() && table.compose_grid && self.seen.as_ref().is_some_and(|seen| !seen.unshown_cell) {
+                let at = table.rows.len();
+                let spanned = table
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .any(|(i, row)| row.cells.iter().any(|c| c.rowspan == 0 || i.saturating_add(usize::from(c.rowspan)) > at));
+                if !spanned && let Some(seen) = self.seen.as_mut() {
+                    seen.unshown_cell = true;
+                }
+            }
+            if !cells.is_empty() || table.compose_grid {
+                table.rows.push(Row { cells });
+            }
             return;
         }
         for cell in cells {
-            self.splice(cell.blocks, cell.padding);
+            self.splice(cell.blocks, cell.padding, cell.room_below);
         }
     }
 
     /// Turn what was read of a table into a block: a data table, a layout table, or, for a table
     /// that only wrapped a column of things, those things.
-    fn end_table(&mut self, table: TableBuild) {
+    fn end_table(&mut self, mut table: TableBuild) {
         if table.flat {
             return;
         }
-        let mut rows = table.rows;
-        let empty = |cell: &Cell| cell.blocks.is_empty() && cell.background.is_none() && !cell.border.any();
-        // Rows and columns that only make room make none here.
-        rows.retain(|r| !r.cells.iter().all(empty));
+        table.finish_row_group();
+        let mut rows = std::mem::take(&mut table.rows);
+        // A cell's picture written into the message is decoded now that its table is made, and not
+        // before: a cell that was not kept (past the caps, or in a table that is flat) takes
+        // nothing from the budget. One that can't be decoded is no picture, so a cell without
+        // anything else is still one that only makes room.
+        for cell in rows.iter_mut().flat_map(|r| &mut r.cells) {
+            cell.bg_picture = self.bg_decoded(cell.bg_picture.take());
+        }
+        // (A cell hidden in its place holds its column.)
+        // (A cell its own style gives padding, holding nothing, keeps its room: a spacer row or column.)
+        let blank = |cell: &Cell| cell.blocks.is_empty() && cell.background.is_none() && cell.bg_picture.is_none() && !cell.border.any();
+        let empty = |cell: &Cell| blank(cell) && !cell.held && !cell.spacer;
+        // Rows and columns that only make room make none here. (A row of cells hidden in their
+        // places keeps its place, under a row span too; a table of nothing else shows nothing.)
+        // (A grid kept for the composer too: one that shows nothing is no grid to write in, its
+        // spacers included.)
+        if rows.iter().flat_map(|r| &r.cells).all(|c| c.held || if table.compose_grid { blank(c) } else { empty(c) }) {
+            return;
+        }
+        if !table.compose_grid {
+            rows.retain(|r| !r.cells.iter().all(empty));
+        }
         let nested = rows.iter().flat_map(|r| &r.cells).any(|c| c.blocks.iter().any(|b| matches!(b.kind, BlockKind::Table(_))));
-        let layout = if table.presentation {
+        let layout = if table.compose_grid {
+            false
+        } else if table.presentation {
             true
         } else if table.header || table.border {
             false
@@ -1664,13 +2854,19 @@ impl Builder {
         if rows.is_empty() {
             return;
         }
-        let columns =
-            rows.iter().map(|r| r.cells.iter().map(|c| usize::from(c.colspan)).sum::<usize>()).max().unwrap_or(1).clamp(1, MAX_TABLE_COLUMNS);
+        // The table's own picture, now that there is a table to put it behind.
+        table.bg_picture = self.bg_decoded(table.bg_picture.take());
+        let columns = if table.compose_grid {
+            grid_width(&rows)
+        } else {
+            rows.iter().map(|r| r.cells.iter().map(|c| usize::from(c.colspan)).sum::<usize>()).max().unwrap_or(1).clamp(1, MAX_TABLE_COLUMNS)
+        };
         // A table that only wraps a column of things is those things. Unless the things are
         // pictures and nothing else, a row each: those are slices of one picture, and stay the
         // rows of a table, for whoever draws them to set them edge to edge.
         let framed = table.lines.iter().any(Line::is_set);
         let plain = table.background.is_none()
+            && table.bg_picture.is_none()
             && !table.outline
             && !framed
             && !table.border
@@ -1682,6 +2878,7 @@ impl Builder {
             && !matches!(table.width, Some(Length::Percent(p)) if p < 100);
         let picture = |cell: &Cell| !cell.blocks.is_empty() && cell.blocks.iter().all(|b| matches!(b.kind, BlockKind::Image { .. }));
         let slices = rows.len() >= 2 && rows.iter().all(|r| r.cells.iter().all(picture));
+        let bare = |c: &Cell| c.background.is_none() && c.bg_picture.is_none() && !c.border.any();
         // A table its text stands apart from ([`TableBuild::outer_align`]) stays one when it is
         // narrower than the line or holds tables floated to a side: it is stood where that
         // alignment says, a share of the line wide or as wide as the floats together, with its
@@ -1692,12 +2889,7 @@ impl Builder {
             || table.outer_align.is_some()
                 && (matches!(table.width, Some(Length::Percent(p)) if p < 100)
                     || rows.iter().flat_map(|r| &r.cells).flat_map(|c| &c.blocks).any(floated));
-        if layout
-            && plain
-            && !slices
-            && !stands
-            && rows.iter().all(|r| r.cells.len() == 1 && r.cells.iter().all(|c| c.background.is_none() && !c.border.any()))
-        {
+        if layout && plain && !slices && !stands && rows.iter().all(|r| r.cells.len() == 1 && r.cells.iter().all(bare)) {
             let outer = table.outer_align.filter(|_| table.width.is_none());
             for (i, row) in rows.into_iter().enumerate() {
                 for mut cell in row.cells {
@@ -1709,13 +2901,14 @@ impl Builder {
                     if let Some(align) = outer {
                         cell.blocks.iter_mut().filter(|b| b.align == Align::Left).for_each(|b| b.align = align);
                     }
-                    self.splice(cell.blocks, cell.padding);
+                    self.splice(cell.blocks, cell.padding, cell.room_below);
                 }
             }
             return;
         }
         let mut kind = BlockKind::Table(Table {
             rows,
+            compose_grid: table.compose_grid,
             columns: u16::try_from(columns).unwrap_or(u16::MAX),
             layout,
             border: table.border,
@@ -1726,6 +2919,7 @@ impl Builder {
             radius: table.radius,
             spacing: table.spacing,
             inline: table.inline,
+            bg_picture: table.bg_picture,
             float: table.float,
             // (The margins of a box on a line are the table's own: the line is placed as a whole.)
             box_margin: if table.inline { table.margin } else { [0, 0] },
@@ -1739,7 +2933,8 @@ impl Builder {
             t.spaced = spaced;
         }
         let inset = if table.inline { [0, 0] } else { table.margin };
-        let block = Block { quote: self.quote_depth(), align: table.align, beside, inset, ..Block::new(kind, Vec::new()) };
+        let block =
+            Block { quote: self.quote_depth(), align: table.align, beside, in_item: self.inside_item(), inset, ..Block::new(kind, Vec::new()) };
         self.emit(block, true);
         let frame = self.frame();
         frame.after_box = table.inline.then_some(table.parent);
@@ -1750,7 +2945,10 @@ impl Builder {
     fn imply_table(&mut self, css_implied: bool) -> Option<usize> {
         self.flush();
         let build = TableBuild {
+            before: (0, 0, 0),
             rows: Vec::new(),
+            compose_grid: false,
+            row_group_start: 0,
             width: None,
             background: None,
             align: Align::Left,
@@ -1768,13 +2966,21 @@ impl Builder {
             full: false,
             last_row: false,
             spacing: None,
+            cell_padding: None,
+            section_gone: false,
             inline: false,
+            bg_picture: None,
             float: false,
             parent: 0,
             outer_align: None,
         };
         if !self.push_node("table", Kind::Table(Box::new(build)), Delta::default(), false) {
             return None;
+        }
+        let frame = self.frame();
+        let before = (std::mem::take(&mut frame.space), std::mem::take(&mut frame.gap), std::mem::take(&mut frame.spacer));
+        if let Some(Kind::Table(table)) = self.nodes.last_mut().map(|n| &mut n.kind) {
+            table.before = before;
         }
         self.implied = self.implied.saturating_add(1);
         Some(self.nodes.len().saturating_sub(1))
@@ -1789,8 +2995,20 @@ impl Builder {
         let parent = self.can_box(tag, &css);
         let inline = parent.is_some();
         let float = if inline { floated(tag, &css) } else { None };
+        let source = if self.frames.len() < MAX_TABLE_DEPTH { self.bg_source(tag, &css, true) } else { None };
+        // (Decoded when the table is made, if it stays: [`Builder::end_table`].)
+        let bg_picture = Self::bg_pending(source, &css);
+        // (A table after a stray cell ends the table that cell started, as text there does.)
+        self.settle();
         let build = TableBuild {
+            before: (0, 0, 0),
             rows: Vec::new(),
+            row_group_start: 0,
+            compose_grid: match self.compose_tables {
+                ComposeTables::Off => false,
+                ComposeTables::All => true,
+                ComposeTables::Marked => tag.attr("data-mailcraft-grid").as_deref() == Some("1"),
+            },
             width: sized(&css, tag.attr("width").and_then(|w| style::attr_length(&w))),
             background: css.background.or_else(|| tag.attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| Some(*bg) != self.backdrop()),
             align: float
@@ -1811,7 +3029,10 @@ impl Builder {
             full: false,
             last_row: false,
             spacing: css.spacing.or_else(|| tag.attr("cellspacing").and_then(|v| style::spacing(&v))),
+            section_gone: false,
+            cell_padding: tag.attr("cellpadding").and_then(|v| style::attr_px(&v)).map(|px| px.round().min(f32::from(MAX_BOX_PX)) as u8),
             inline,
+            bg_picture,
             float: float.is_some(),
             parent: parent.unwrap_or(0),
             outer_align: (self.style().align_attr && self.style().align != Align::Left).then_some(self.style().align),
@@ -1837,6 +3058,9 @@ impl Builder {
             return;
         };
         if self.table_at(table).is_none_or(|t| t.flat || t.full) {
+            if self.table_at(table).is_some_and(|t| t.full) {
+                self.stop();
+            }
             self.flush();
             return;
         }
@@ -1845,16 +3069,26 @@ impl Builder {
         }
         self.flush();
         if let Some(t) = self.table_at(table) {
+            if t.rows.len() >= MAX_TABLE_ROWS {
+                t.full = true;
+                self.stop();
+                return;
+            }
             t.last_row = t.rows.len() + 1 >= MAX_TABLE_ROWS;
         }
         let css = css_of(tag);
         let attr = |attribute| if name == "tr" { tag.attr(attribute) } else { None };
         let mut delta = Delta { hooked: hooked(tag), ..Delta::of(&css) };
-        delta.or_attr_align(attr("align").and_then(|a| style::attr_align(&a)));
-        let background = css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| Some(*bg) != self.backdrop());
+        delta.or_attr_align(attr("align").as_deref());
+        // (A row of a table section that is not there is gone with it; nothing past its table counts.)
+        let section_gone = self.table_at(table).is_some_and(|t| t.section_gone);
+        let gone = css.display_none || tag.has("hidden") || section_gone;
+        let hidden = css.hidden || tag.has("hidden") || section_gone;
+        let unseen = self.hidden > 0 || hidden;
+        let background =
+            css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| !unseen && Some(*bg) != self.backdrop());
         let valign = css.valign.or_else(|| attr("valign").and_then(|v| style::valign(&v)));
-        let row = RowBuild { cells: Vec::new(), background, valign, full: false };
-        let hidden = css.hidden || tag.has("hidden");
+        let row = RowBuild { cells: Vec::new(), background, valign, full: false, gone };
         if !self.push_node(name, Kind::Row(row), delta, hidden) {
             self.overflow = self.overflow.saturating_add(1);
         }
@@ -1872,6 +3106,9 @@ impl Builder {
             return;
         };
         if self.table_at(table).is_none_or(|t| t.flat || t.full) {
+            if self.table_at(table).is_some_and(|t| t.full) {
+                self.stop();
+            }
             self.flush();
             return;
         }
@@ -1885,7 +3122,7 @@ impl Builder {
                 }
                 if !self.push_node(
                     "",
-                    Kind::Row(RowBuild { cells: Vec::new(), background: None, valign: None, full: false }),
+                    Kind::Row(RowBuild { cells: Vec::new(), background: None, valign: None, full: false, gone: false }),
                     Delta::default(),
                     false,
                 ) {
@@ -1896,10 +3133,14 @@ impl Builder {
             }
         };
         if self.row_at(row).is_none_or(|r| r.full) {
+            if self.row_at(row).is_some_and(|r| r.full) {
+                self.stop();
+            }
             self.flush();
             return;
         }
         if self.cells >= MAX_CELLS {
+            self.stop();
             if let Some(t) = self.table_at(table) {
                 t.full = true;
             }
@@ -1912,26 +3153,58 @@ impl Builder {
         self.flush();
         let css = css_of(tag);
         let attr = |attribute: &str| if matches!(name, "td" | "th") { tag.attr(attribute) } else { None };
-        let span = |name: &str, max: u16| attr(name).and_then(|v| v.trim().parse::<u32>().ok()).map_or(1, |n| n.clamp(1, u32::from(max)) as u16);
+        let source = self.bg_source(tag, &css, matches!(name, "td" | "th"));
+        // (Decoded when its table is made, if it stays: [`Builder::end_table`].)
+        let bg_picture = Self::bg_pending(source, &css);
+        let grid = self.table_at(table).is_some_and(|t| t.compose_grid);
+        let span =
+            |name: &str, min: u32, max: u16| attr(name).and_then(|v| v.trim().parse::<u32>().ok()).map_or(1, |n| n.clamp(min, u32::from(max)) as u16);
+        let background = css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| Some(*bg) != self.backdrop());
+        // (A bar takes its row's colour where it has none of its own, as the cell does.)
+        let colour = background.or_else(|| self.row_at(row).and_then(|r| r.background));
+        // `cellpadding` fills the sides the cell's own style leaves open.
+        let cell_padding = self.table_at(table).and_then(|t| t.cell_padding);
+        let mut padding = css.padding;
+        if let Some(px) = cell_padding {
+            padding.iter_mut().for_each(|side| *side = side.or(Some(px)));
+        }
         let build = CellBuild {
             header,
-            colspan: span("colspan", MAX_TABLE_COLUMNS as u16),
-            rowspan: span("rowspan", MAX_ROW_SPAN),
-            background: css.background.or_else(|| attr("bgcolor").and_then(|c| style::attr_color(&c))).filter(|bg| Some(*bg) != self.backdrop()),
+            colspan: span("colspan", 1, MAX_TABLE_COLUMNS as u16),
+            rowspan: span("rowspan", u32::from(!grid), MAX_ROW_SPAN),
+            background,
             width: sized(&css, attr("width").and_then(|w| style::attr_length(&w))),
             border: {
                 let [top, right, bottom, left] = css.borders;
                 Sides { top, right, bottom, left }
             },
             lines: css.lines,
-            padding: css.padding_insets(),
+            padding: padding.iter().any(Option::is_some).then(|| {
+                let [top, right, bottom, left] = padding.map(|side| side.unwrap_or(0));
+                Insets { top, right, bottom, left }
+            }),
             radius: css.radius,
             valign: css.valign.or_else(|| attr("valign").and_then(|v| style::valign(&v))).or_else(|| self.row_at(row).and_then(|r| r.valign)),
+            bg_picture,
+            bar: colour.and(bar_px(css.height.or_else(|| attr("height").and_then(|h| style::attr_px(&h))))),
+            gone: css.display_none || tag.has("hidden"),
+            held: self.hidden > 0 || css.hidden,
+            faint: false,
+            unshown_at: self.unshown,
+            padded: css.padding.iter().flatten().any(|px| *px > 0),
+            room_below: 0,
+        };
+        // A cell hidden in its place (`visibility: hidden` and the like, its own or round it) keeps
+        // its room and shows nothing: no colour, picture, lines or bar.
+        let build = if build.held {
+            CellBuild { background: None, bg_picture: None, border: Sides::default(), lines: [Line::default(); 4], bar: None, ..build }
+        } else {
+            build
         };
         let mut delta = Delta { hooked: hooked(tag), ..Delta::of(&css) };
         delta.cell = true;
         delta.bold = delta.bold.or(header.then_some(true));
-        delta.or_attr_align(attr("align").and_then(|a| style::attr_align(&a)));
+        delta.or_attr_align(attr("align").as_deref());
         if header && delta.align.is_none() && self.style().align_reset {
             delta.align = Some(Align::Center);
         }
@@ -1969,12 +3242,32 @@ impl Builder {
         }
     }
 
+    fn table_row_group(&mut self, data: bool, gone: bool) {
+        // (A section tag inside a cell is ignored, as in a browser: it neither starts nor ends one.)
+        if let Some(index) = self.table_index()
+            && !self.nodes.iter().skip(index.saturating_add(1)).any(|n| matches!(n.kind, Kind::Cell(_)))
+            && let Some(table) = self.table_at(index)
+        {
+            table.section_gone = gone;
+        }
+        let grid =
+            self.overflow == 0 && self.table_index().is_some_and(|index| self.table_at(index).is_some_and(|table| table.compose_grid && !table.full));
+        if grid {
+            // A group boundary also ends its last row when the row's end tag was omitted.
+            self.end_row_tag();
+            if let Some(table) = self.table_index().and_then(|index| self.table_at(index)) {
+                table.finish_row_group();
+            }
+        }
+        self.table_part(data);
+    }
+
     fn end_cell_tag(&mut self) {
         if self.overflow > 0 {
             self.overflow -= 1;
             return;
         }
-        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)), |k| matches!(k, Kind::Table(_))) else { return };
+        let Some(cell) = self.find(|n| matches!(n.kind, Kind::Cell(_)), |n| matches!(n.kind, Kind::Table(_))) else { return };
         // A cell that takes what is left of a capped row or table stays open.
         let stays = self.nodes.iter().take(cell).rev().find_map(|n| match &n.kind {
             Kind::Row(row) => Some(row.full),
@@ -1993,7 +3286,7 @@ impl Builder {
             self.overflow -= 1;
             return;
         }
-        let Some(row) = self.find(|n| matches!(n.kind, Kind::Row(_)), |k| matches!(k, Kind::Table(_))) else { return };
+        let Some(row) = self.find(|n| matches!(n.kind, Kind::Row(_)), |n| matches!(n.kind, Kind::Table(_))) else { return };
         if self.table_index().and_then(|t| self.nodes.get(t)).is_some_and(|n| matches!(&n.kind, Kind::Table(t) if t.full)) {
             self.flush();
         } else {
@@ -2123,11 +3416,14 @@ impl Builder {
         let css = css_of(tag);
         let own = Delta::of(&css);
         delta.bold = own.bold.or(delta.bold);
+        delta.weight = own.weight.or(delta.weight);
         delta.italic = own.italic.or(delta.italic);
         delta.underline = own.underline.or(delta.underline);
         delta.strike = own.strike.or(delta.strike);
         delta.color = own.color.or(delta.color);
         delta.size = own.size.or(delta.size);
+        // (Read for text in a line alone: a cell's `vertical-align` is another thing.)
+        delta.rise = css.rise.or(delta.rise);
         delta.font = own.font.or(delta.font);
         delta.line_height = own.line_height.or(delta.line_height);
         delta.background = css.background.or(delta.background);
@@ -2140,8 +3436,11 @@ impl Builder {
         // (Not in the middle of a sentence: there it is a run of text with a highlight, as before.)
         let parent = if has_box_look(&css) && !hidden { self.can_box(tag, &css) } else { None };
         if let Some(parent) = parent {
+            // End a stray table before the frame saves and resets the surrounding inset.
+            self.settle();
             // (White space in front of it is not a line of its own.)
             self.spans.clear();
+            self.forget_looks();
             self.flush();
             self.after_picture = false;
             let margins = css.margin_insets();
@@ -2156,9 +3455,14 @@ impl Builder {
                 lines: if outline { css.lines } else { [Line::default(); 4] },
                 radius: if background.is_some() || outline { css.radius } else { 0 },
                 margin: [margins.left, margins.right],
+                bar: None,
                 inline: true,
                 table: css.table,
                 parent,
+                bg_picture: {
+                    let source = self.bg_source(tag, &css, false);
+                    self.bg_picture(source, &css)
+                },
             };
             delta.background = None;
             delta.align = own_align.or(delta.align);
@@ -2189,7 +3493,7 @@ impl Builder {
             self.inline_overflow -= 1;
             return;
         }
-        let Some(index) = self.find(
+        let Some(index) = self.find_end(
             |n| n.name == name && matches!(n.kind, Kind::Format | Kind::InlineBox(_, true)),
             |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)),
         ) else {
@@ -2203,12 +3507,39 @@ impl Builder {
     fn close_format(&mut self, index: usize) {
         // (A box, or a link opened as a block, ends as a block does.)
         if self.nodes.get(index).is_some_and(|n| matches!(n.kind, Kind::InlineBox(..) | Kind::Block(_))) {
-            self.close_at(index, false);
+            self.close_end_at(index);
             return;
         }
+        self.drop_open_element(index);
+    }
+
+    fn drop_open_element(&mut self, index: usize) {
         let node = self.nodes.remove(index);
         self.leave(node);
         self.restyle(index);
+    }
+
+    /// An end tag can close an element between an implied table and its
+    /// current native row without closing the row itself.
+    fn close_end_at(&mut self, index: usize) {
+        if let Some(table) = self.settle_index().filter(|&table| index > table)
+            && let Some(row) = self.above(index, |kind| matches!(kind, Kind::Row(_)))
+        {
+            if matches!(&self.nodes[table].kind, Kind::Table(grid) if !grid.css_implied) && matches!(self.nodes[row].name, "" | "tr") {
+                // Close the element's children from the inside out, keeping visible formatting
+                // open as in close_at. The native row and its contents stay on the stack.
+                for child in (index + 1..row).rev() {
+                    let node = &self.nodes[child];
+                    if node.hidden || !matches!(node.kind, Kind::Format) {
+                        let node = self.nodes.remove(child);
+                        self.leave(node);
+                    }
+                }
+            }
+            self.drop_open_element(index);
+        } else {
+            self.close_at(index, false);
+        }
     }
 
     fn end_inline(&mut self, name: &str) {
@@ -2217,19 +3548,10 @@ impl Builder {
             return;
         }
         // As in a browser, the end tag is ignored when a block was opened inside the element.
-        let mut target = None;
-        for (i, node) in self.nodes.iter().enumerate().rev() {
-            match &node.kind {
-                Kind::Inline | Kind::Marker | Kind::InlineBox(_, false) if node.name == name => {
-                    target = Some(i);
-                    break;
-                }
-                Kind::Inline | Kind::Marker | Kind::Format | Kind::InlineBox(..) => {}
-                _ => break,
-            }
-        }
-        if let Some(index) = target {
-            self.close_at(index, false);
+        let inline = |k: &Kind| matches!(k, Kind::Inline | Kind::Marker | Kind::InlineBox(_, false));
+        let barrier = |k: &Kind| !matches!(k, Kind::Inline | Kind::Marker | Kind::Format | Kind::InlineBox(..));
+        if let Some(index) = self.find_end(|n| n.name == name && inline(&n.kind), barrier) {
+            self.close_end_at(index);
         }
     }
 
@@ -2240,9 +3562,8 @@ impl Builder {
         // end the `<p>` round them: closed with it, the link and its box would go, where a browser
         // opens the link again inside the block. The block is laid out inside the link's box.)
         let barrier = |n: &Node| matches!(n.kind, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)) || is_block_box(n);
-        let nearest = self.nodes.iter().rposition(|n| wanted(n) || barrier(n));
-        if let Some(index) = nearest.filter(|i| self.nodes.get(*i).is_some_and(wanted)) {
-            self.close_at(index, false);
+        if let Some(index) = self.find_end_if(wanted, barrier, |_| true) {
+            self.close_end_at(index);
         }
     }
 
@@ -2287,13 +3608,16 @@ impl Builder {
         }
         // The nearest open element of that name, whatever it is: an inline `<span>` inside a
         // `<span>` opened as a block ends itself, not the block around it.
-        let named = self.find(|n| n.name == name, |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)));
-        match named {
-            Some(index) if self.nodes.get(index).is_some_and(|n| matches!(n.kind, Kind::Block(_))) => {
-                self.close_at(index, false);
-                true
-            }
-            _ => false,
+        let named = self.find_end_if(
+            |n| n.name == name,
+            |n| matches!(n.kind, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)),
+            |n| matches!(n.kind, Kind::Block(_)),
+        );
+        if let Some(index) = named {
+            self.close_end_at(index);
+            true
+        } else {
+            false
         }
     }
 
@@ -2303,6 +3627,7 @@ impl Builder {
         if self.boxed.is_some() && self.line_is_blank() {
             // (White space between boxes is not a paragraph of its own.)
             self.spans.clear();
+            self.forget_looks();
         }
         // (A link or a span is phrasing: it never ends the `<p>` it is in, and the button it
         // makes takes the paragraph's alignment, colour and size, as does the text after it.)
@@ -2312,12 +3637,12 @@ impl Builder {
         self.flush();
         let css = css_of(tag);
         let mut delta = Delta { hooked: hooked(tag), ..Delta::of(&css) };
-        let align = if name == "center" { Some(Align::Center) } else { tag.attr("align").and_then(|a| style::attr_align(&a)) };
+        let align = if name == "center" { Some("center".into()) } else { tag.attr("align") };
         if matches!(name, "div" | "p" | "center") {
-            delta.or_attr_align(align);
-        } else {
+            delta.or_attr_align(align.as_deref());
+        } else if delta.align.is_none() {
             // (`<body align>`, `<section align>` and the like align as a style does.)
-            delta.align = delta.align.or(align);
+            delta.or_attr_side(align.as_deref());
         }
         if let Some(own) = own {
             delta.link = own.link.clone();
@@ -2338,7 +3663,8 @@ impl Builder {
         let paragraph = name == "p" && !outlook;
         // A box on a line (`display: inline-block`) that has something to show of its own: padding,
         // a background, a frame or a width. Without them it is a block as any other.
-        let asks = background.is_some() || has_box_look(&css);
+        let source = self.bg_source(tag, &css, name == "body");
+        let asks = background.is_some() || source.is_some() || has_box_look(&css);
         let parent = if asks && name != "body" { self.can_box(tag, &css) } else { None };
         let inline = parent.is_some();
         let margin_above = !inline && css.margin_top_zero.map_or(paragraph, |zero| !zero);
@@ -2349,7 +3675,9 @@ impl Builder {
         let [top, _, bottom, left] = css.borders;
         // (Only a `max-width` makes a block a card; automatic margins alone have nothing to centre.)
         let capped = css.max_width.filter(|_| !paragraph && name != "body");
-        let boxed = (background.is_some() || outline || capped.is_some() || inline) && self.frames.len() < MAX_TABLE_DEPTH;
+        let boxed = (background.is_some() || source.is_some() || outline || capped.is_some() || inline) && self.frames.len() < MAX_TABLE_DEPTH;
+        // (Decoded only for a box that is made.)
+        let bg_picture = if boxed { self.bg_picture(source, &css) } else { None };
         let padding = css.padding_insets().unwrap_or_default();
         // (A box on a line takes no margins above and below: the lines of boxes have their own gap.)
         let margins = if inline { Insets { top: 0, bottom: 0, ..css.margin_insets() } } else { css.margin_insets() };
@@ -2379,10 +3707,17 @@ impl Builder {
                 parent: parent.unwrap_or(0),
                 padding: css.padding_insets(),
                 lines: if outline { css.lines } else { [Line::default(); 4] },
-                radius: if background.is_some() || outline { css.radius } else { 0 },
+                radius: if background.is_some() || bg_picture.is_some() || outline { css.radius } else { 0 },
                 margin: [margins.left, margins.right],
+                bar: background.filter(|_| self.hidden == 0).and(bar_px(css.height)),
+                bg_picture,
             }),
         };
+        // A box has its own frame and may draw even with no text. Plain blocks settle the table
+        // only once they show content.
+        if boxed {
+            self.settle();
+        }
         if margin_above {
             self.want_space(1);
         }
@@ -2406,6 +3741,7 @@ impl Builder {
         }
         if mso && let Some(MsoList::Level(level)) = css.mso_list {
             self.item = Some(BlockKind::ListItem { marker: Marker::Bullet, depth: level.saturating_sub(1) });
+            self.marker_due = None;
             self.mso_item = true;
         }
         true
@@ -2418,8 +3754,8 @@ impl Builder {
             return;
         }
         let wanted = |n: &Node| n.name == name && matches!(n.kind, Kind::Block(_));
-        match self.find(wanted, |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
-            Some(index) => self.close_at(index, false),
+        match self.find_end(wanted, |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
+            Some(index) => self.close_end_at(index),
             None => {
                 self.flush();
                 // A stray `</p>` is an empty paragraph in a browser.
@@ -2437,8 +3773,8 @@ impl Builder {
             return;
         }
         let barrier = |k: &Kind| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)) || (stop_at_list && matches!(k, Kind::List { .. }));
-        if let Some(index) = self.find(|n| wanted(&n.kind), barrier) {
-            self.close_at(index, false);
+        if let Some(index) = self.find_end(|n| wanted(&n.kind), barrier) {
+            self.close_end_at(index);
         }
     }
 
@@ -2446,10 +3782,14 @@ impl Builder {
         let css = css_of(tag);
         let mut delta = Delta { hooked: hooked(tag), ..Delta::of(&css) };
         // (A heading's or a list's `align` aligns as a style does, into a table too.)
-        delta.align = delta.align.or_else(|| tag.attr("align").and_then(|a| style::attr_align(&a)));
+        if delta.align.is_none() {
+            delta.or_attr_side(tag.attr("align").as_deref());
+        }
         // A heading is bold unless it says it is not.
-        if matches!(kind, Kind::Heading(_)) {
+        if let Kind::Heading(level) = kind {
             delta.bold = delta.bold.or(Some(true));
+            // (Text to write on with has no headings: theirs is ordinary text there, and so are its superscripts.)
+            delta.heading = (self.decode || self.count_only).then(|| style::heading_px(level));
         }
         if self.push_node(name, kind, delta, css.hidden || tag.has("hidden")) {
             true
@@ -2461,16 +3801,16 @@ impl Builder {
 
     fn open_item(&mut self, tag: &Tag<'_>) {
         if let Some(index) =
-            self.find(|n| matches!(n.kind, Kind::Item(_)), |k| matches!(k, Kind::List { .. } | Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)))
+            self.find_end(|n| matches!(n.kind, Kind::Item(..)), |k| matches!(k, Kind::List { .. } | Kind::Cell(_) | Kind::Row(_) | Kind::Table(_)))
         {
-            self.close_at(index, false);
+            self.close_end_at(index);
         }
         self.close_paragraph();
         self.flush();
         let depth = u8::try_from(self.lists.saturating_sub(1)).unwrap_or(u8::MAX);
         let value = tag.attr("value").and_then(|v| v.trim().parse::<u32>().ok());
         let barrier = |k: &Kind| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_));
-        let list = self.find(|n| matches!(n.kind, Kind::List { .. }), barrier);
+        let list = self.find_end(|n| matches!(n.kind, Kind::List { .. }), barrier);
         let mut marker = Marker::Bullet;
         if let Some(index) = list
             && let Some(Node { kind: Kind::List { next: Some(next), numbering, .. }, .. }) = self.nodes.get_mut(index)
@@ -2479,8 +3819,10 @@ impl Builder {
             *next = number.saturating_add(1);
             marker = numbered(*numbering, number);
         }
-        if self.open_structure("li", Kind::Item(depth), tag) {
+        self.items = self.items.saturating_add(1);
+        if self.open_structure("li", Kind::Item(depth, self.items), tag) {
             self.item = Some(BlockKind::ListItem { marker, depth });
+            self.marker_due = None;
         }
     }
 
@@ -2502,7 +3844,17 @@ impl Builder {
             "code" => self.open_inline("code", true, tag, Delta { code: on, ..Delta::default() }),
             "small" => self.open_inline("small", true, tag, Delta { size: Some(Size::Scale(0.85)), ..Delta::default() }),
             "big" => self.open_inline("big", true, tag, Delta { size: Some(Size::Scale(1.2)), ..Delta::default() }),
-            "sub" => self.open_inline("sub", true, tag, Delta { size: Some(Size::Scale(0.8)), ..Delta::default() }),
+            "sub" => {
+                // (Its own `style` can put it on the line. A style sheet that does nearly always moves it by
+                // `top` instead, and so does a `style` made from such a sheet: those leave it raised.)
+                let on_line = tag.attr("style").map(|s| Css::parse(&s)).is_some_and(|own| own.on_line && own.moved == [false; 2]);
+                let rise = match tag.name.as_str() {
+                    _ if on_line => Rise::Px(0.0),
+                    "sup" => Rise::SUPER,
+                    _ => Rise::SUB,
+                };
+                self.open_inline("sub", true, tag, Delta { size: Some(Size::Scale(RAISED_SCALE)), rise: Some(rise), ..Delta::default() });
+            }
             "mark" => self.open_inline("mark", true, tag, Delta { background: Some(Rgb(0xff, 0xff, 0x00)), ..Delta::default() }),
             "font" => {
                 let delta = Delta {
@@ -2515,7 +3867,7 @@ impl Builder {
             }
             "a" => {
                 // A link doesn't nest in a link.
-                if let Some(index) = self.find(|n| n.name == "a", |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
+                if let Some(index) = self.find_end(|n| n.name == "a", |k| matches!(k, Kind::Cell(_) | Kind::Row(_) | Kind::Table(_))) {
                     self.close_format(index);
                 }
                 let link: Option<Arc<str>> = match self.own_link {
@@ -2557,10 +3909,8 @@ impl Builder {
                 let level = tag.name.as_bytes().get(1).map_or(1, |d| d.saturating_sub(b'0')).clamp(1, 6);
                 self.close_paragraph();
                 // A heading does not nest in a heading.
-                if let Some(index) =
-                    self.nodes.len().checked_sub(1).filter(|i| self.nodes.get(*i).is_some_and(|n| matches!(n.kind, Kind::Heading(_))))
-                {
-                    self.close_at(index, false);
+                if let Some(index) = self.find_end(|n| matches!(n.kind, Kind::Heading(_)), |_| true) {
+                    self.close_end_at(index);
                 }
                 self.flush();
                 self.want_space(1);
@@ -2615,8 +3965,19 @@ impl Builder {
             "tr" => self.open_row(tag, "tr"),
             "td" => self.open_cell(tag, "td", false),
             "th" => self.open_cell(tag, "th", true),
-            "caption" | "thead" | "tfoot" => self.table_part(true),
-            "tbody" | "html" | "head" | "option" | "optgroup" => self.table_part(false),
+            "thead" | "tfoot" | "tbody" => {
+                let css = css_of(tag);
+                self.table_row_group(tag.name != "tbody", css.display_none || tag.has("hidden"));
+            }
+            "caption" => self.table_part(true),
+            "html" => {
+                // (The whole message reads the way `<html dir>` says, under what its body says.)
+                if let Some(dir) = css_of(tag).direction {
+                    self.base.dir = dir;
+                }
+                self.table_part(false);
+            }
+            "head" | "option" | "optgroup" => self.table_part(false),
             name => {
                 if let Some(name) = block_name(name) {
                     self.open_block(name, tag);
@@ -2642,14 +4003,15 @@ impl Builder {
             "br" => self.line_break(),
             "h1" => self.end_structure(|k| matches!(k, Kind::Heading(_)), false),
             "ul" => self.end_structure(|k| matches!(k, Kind::List { .. }), false),
-            "li" => self.end_structure(|k| matches!(k, Kind::Item(_)), true),
+            "li" => self.end_structure(|k| matches!(k, Kind::Item(..)), true),
             "blockquote" => self.end_structure(|k| matches!(k, Kind::Quote { .. }), false),
             "pre" => self.end_structure(|k| matches!(k, Kind::Pre), false),
             "table" => self.end_table_tag(),
             "tr" => self.end_row_tag(),
             "td" | "th" => self.end_cell_tag(),
             // The message's own style lasts to its end, whatever follows `</body>`.
-            "caption" | "thead" | "tbody" | "tfoot" | "html" | "head" | "body" | "option" | "optgroup" => self.flush(),
+            "thead" | "tbody" | "tfoot" => self.table_row_group(false, false),
+            "caption" | "html" | "head" | "body" | "option" | "optgroup" => self.flush(),
             name => {
                 if block_name(name).is_some() {
                     self.end_block(name);
@@ -2729,19 +4091,27 @@ fn is_block_box(node: &Node) -> bool {
 /// Whether a style gives an element something to show of its own as a box: a background, a frame,
 /// padding that is more than none, or a width.
 pub(crate) fn has_box_look(css: &Css) -> bool {
-    css.background.is_some() || css.framed() || css.padding_insets().is_some_and(Insets::any) || box_width(css).is_some()
+    css.background.is_some()
+        || css.bg.image.as_ref().and_then(Option::as_ref).is_some_and(|url| data::is_data(url) || bg_url(url.clone()).is_some())
+        || css.framed()
+        || css.padding_insets().is_some_and(Insets::any)
+        || box_width(css).is_some()
 }
 
 /// Whether the element is one the blocks leave out: hidden by its style or its `hidden`
 /// attribute, or a picture of two pixels or less in either direction (a tracker, not something to
 /// show). The one test of it, for the blocks and for a message's design for dark windows.
 pub(crate) fn left_out(tag: &Tag<'_>, css: &Css) -> bool {
-    if css.hidden || tag.has("hidden") {
-        return true;
-    }
-    if tag.name != "img" {
-        return false;
-    }
+    hides(tag, css) || (tag.name == "img" && is_speck(tag, css))
+}
+
+/// Whether the element is hidden, by its style or its `hidden` attribute.
+fn hides(tag: &Tag<'_>, css: &Css) -> bool {
+    css.hidden || tag.has("hidden")
+}
+
+/// Whether a picture is of two pixels or less in either direction.
+fn is_speck(tag: &Tag<'_>, css: &Css) -> bool {
     let px = |name: &str| tag.attr(name).and_then(|v| style::attr_px(&v));
     let tiny = |v: Option<f32>| v.is_some_and(|v| v <= 2.0);
     tiny(px("width")) || tiny(px("height")) || tiny(css.width) || tiny(css.height)
@@ -2750,10 +4120,42 @@ pub(crate) fn left_out(tag: &Tag<'_>, css: &Css) -> bool {
 /// What an element's style sheet rules and its `style` attribute say, in the order of the
 /// cascade (`sheet::css_with`).
 pub(crate) fn css_of(tag: &Tag<'_>) -> Css {
-    match &tag.sheet {
+    let mut css = match &tag.sheet {
         None => tag.attr("style").map(|s| Css::parse(&s)).unwrap_or_default(),
         Some(applied) => sheet::css_with(applied, tag.attr("style").as_deref()),
+    };
+    // Native table cells can grow to fit their content even with a zero maximum width.
+    if css.zero_max_width_only && matches!(tag.name.as_str(), "td" | "th") {
+        css.hidden = false;
+        css.max_width = None;
     }
+    // (`dir` is a style a browser gives the element, which the message's own beats.)
+    css.direction = css.direction.or_else(|| tag.attr("dir").as_deref().and_then(Dir::attr));
+    css
+}
+
+/// The tallest coloured bar an empty block or cell may be, in pixels: an accent above a card or a
+/// divider is a few pixels, and past this a bar of nothing but colour would only push the message
+/// down the pane (a sender could fill the screen with it). The same as the room a box may have.
+const MAX_BAR_PX: u8 = MAX_BOX_PX;
+
+/// The height of a coloured bar: whole pixels of a `height` (a style's, or a cell's attribute), 1
+/// to [`MAX_BAR_PX`]; nothing for none, zero, a negative one or nonsense.
+fn bar_px(height: Option<f32>) -> Option<u8> {
+    height.filter(|h| h.is_finite() && *h >= 0.5).map(|h| h.round().min(f32::from(MAX_BAR_PX)) as u8)
+}
+
+/// Whether blocks hold nothing to see: no blocks, or only paragraphs of white space.
+fn blank(blocks: &[Block]) -> bool {
+    blocks.iter().all(|b| matches!(b.kind, BlockKind::Paragraph) && b.spans.iter().all(|s| s.text.trim().is_empty()))
+}
+
+/// The room inside a coloured bar: its height above, on top of its own padding.
+// lean: the height rides as room above in a cell that holds nothing, which both renderers draw
+// as they are; a `Cell::height` of its own if a cell with content ever needs one.
+fn bar(padding: Option<Insets>, height: u8) -> Option<Insets> {
+    let pad = padding.unwrap_or_default();
+    Some(Insets { top: pad.top.saturating_add(height).min(MAX_BOX_PX), ..pad })
 }
 
 /// Whether an element carries a class or an id ([`Delta::hooked`]).
@@ -2795,6 +4197,76 @@ pub(crate) fn picture_url(raw: Option<String>) -> Option<String> {
     is_safe_url(&url).then_some(url)
 }
 
+impl TableBuild {
+    fn finish_row_group(&mut self) {
+        if !self.compose_grid {
+            return;
+        }
+        let explicit_end = self.rows.len();
+        let implied_end = self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(self.row_group_start)
+            .flat_map(|(row, data)| data.cells.iter().map(move |cell| row + usize::from(cell.rowspan)))
+            .max()
+            .unwrap_or(explicit_end);
+        let end = explicit_end.max(implied_end);
+        if end > MAX_TABLE_ROWS {
+            // Keep the existing text fallback rather than let a span cross into the next group.
+            self.compose_grid = false;
+        } else {
+            self.rows.resize_with(end, || Row { cells: Vec::new() });
+        }
+        for (offset, row) in self.rows.iter_mut().skip(self.row_group_start).enumerate() {
+            let remaining = end - self.row_group_start - offset;
+            for cell in &mut row.cells {
+                if cell.rowspan == 0 {
+                    // An over-limit group cannot be represented faithfully in a draft.
+                    cell.rowspan = if !self.compose_grid {
+                        1
+                    } else if remaining > usize::from(MAX_ROW_SPAN) {
+                        u16::MAX
+                    } else {
+                        remaining as u16
+                    };
+                }
+            }
+        }
+        self.row_group_start = end;
+    }
+}
+
+/// Grid width including cells carried down from earlier rows. A result above the reader's
+/// column cap is kept above it so that the composer can fall back to text.
+fn grid_width(rows: &[Row]) -> usize {
+    let mut covered = [0usize; MAX_TABLE_COLUMNS];
+    let mut width = 1;
+    for row in rows {
+        let mut col = 0;
+        for cell in &row.cells {
+            while covered.get(col).is_some_and(|n| *n > 0) {
+                col += 1;
+            }
+            let end = col + usize::from(cell.colspan);
+            let Some(area) = covered.get_mut(col..end) else { return MAX_TABLE_COLUMNS + 1 };
+            area.iter_mut().for_each(|n| *n = (*n).max(usize::from(cell.rowspan)));
+            col = end;
+        }
+        width = width.max(col);
+        covered.iter_mut().for_each(|n| *n = n.saturating_sub(1));
+    }
+    width
+}
+
+/// The address of a picture behind a box attached to the message, when it may be used:
+/// [`picture_url`], and `cid:` alone. An address on the web is never used for one.
+fn bg_url(raw: String) -> Option<String> {
+    let src = picture_url(Some(raw))?;
+    let scheme = src.split_once(':').map_or("", |(scheme, _)| scheme);
+    scheme.eq_ignore_ascii_case("cid").then_some(src)
+}
+
 /// Where each cell of `rows` sits, as the reading pane places it: its first column and how many it
 /// covers, minding the cells above that span rows, a span held to the columns there are. `None`
 /// when a row has more than the widest row's columns (as a cell above that spans rows can make
@@ -2825,7 +4297,8 @@ fn places(rows: &[Row]) -> Option<Vec<Vec<(usize, usize)>>> {
 }
 
 /// Whether the rows read like a grid of short texts: at least two rows with something in two
-/// cells, nearly every row as wide as the widest, and nothing in a cell but a little text.
+/// cells, nearly every row as wide as the widest, and nothing in a cell but a little text and
+/// rules; a cell over all the columns is a separator or a note, and may hold more text.
 fn looks_like_data(rows: &[Row]) -> bool {
     let width = |row: &Row| row.cells.iter().map(|c| usize::from(c.colspan)).sum::<usize>();
     let columns = rows.iter().map(width).max().unwrap_or(0);
@@ -2838,9 +4311,12 @@ fn looks_like_data(rows: &[Row]) -> bool {
         return false;
     }
     rows.iter().flat_map(|r| &r.cells).all(|cell| {
+        // (A cell over every column separates the grid or notes what it says; it is not a column
+        // of it, and is held to the wider of the two limits.)
+        let note = usize::from(cell.colspan) == columns;
         cell.blocks.len() <= 3
-            && cell.blocks.iter().all(|b| matches!(b.kind, BlockKind::Paragraph))
-            && cell.blocks.iter().flat_map(|b| &b.spans).map(|s| s.text.len()).sum::<usize>() <= DATA_CELL_TEXT
+            && cell.blocks.iter().all(|b| matches!(b.kind, BlockKind::Paragraph | BlockKind::Rule))
+            && cell.blocks.iter().flat_map(|b| &b.spans).map(|s| s.text.len()).sum::<usize>() <= if note { DATA_NOTE_TEXT } else { DATA_CELL_TEXT }
     })
 }
 
@@ -2950,6 +4426,58 @@ pub(crate) fn canon(name: &str) -> &str {
     }
 }
 
+/// Whether a start tag ends the SVG or MathML it is in, as a browser reads it (the HTML standard's
+/// rules for foreign content): an HTML element that has no place there.
+pub(crate) fn breaks_out_of_foreign(tag: &Tag<'_>) -> bool {
+    const OUT: [&str; 44] = [
+        "b",
+        "big",
+        "blockquote",
+        "body",
+        "br",
+        "center",
+        "code",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "em",
+        "embed",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "head",
+        "hr",
+        "i",
+        "img",
+        "li",
+        "listing",
+        "menu",
+        "meta",
+        "nobr",
+        "ol",
+        "p",
+        "pre",
+        "ruby",
+        "s",
+        "small",
+        "span",
+        "strong",
+        "strike",
+        "sub",
+        "sup",
+        "table",
+        "tt",
+        "u",
+        "ul",
+        "var",
+    ];
+    OUT.contains(&tag.name.as_str()) || (tag.name == "font" && ["color", "face", "size"].iter().any(|a| tag.has(a)))
+}
+
 /// Elements that start on a new line and carry no meaning of their own here.
 pub(crate) fn block_name(name: &str) -> Option<&'static str> {
     const BLOCKS: [&str; 25] = [
@@ -2982,5 +4510,7 @@ pub(crate) fn block_name(name: &str) -> Option<&'static str> {
     BLOCKS.iter().copied().find(|b| *b == name)
 }
 
+#[cfg(test)]
+mod grid_guard_tests;
 #[cfg(test)]
 pub(crate) mod tests;

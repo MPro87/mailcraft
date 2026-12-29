@@ -21,10 +21,10 @@ import androidx.compose.runtime.collectAsState
 import uniffi.mailcraft_mobile.ComposeStart
 import uniffi.mailcraft_mobile.Core
 
-/** What is said when a message is done with: it is queued (not yet sent from the phone), filed as sent, or kept as a draft. */
+/** What is said when a message is done with: it is queued (the next Send/Receive sends it), filed as sent, or kept as a draft. */
 internal fun doneText(texts: Texts, done: ComposeDone): String? = when (done) {
     is ComposeDone.Sent ->
-        if (done.queued) texts.t("Message queued. Sending from this phone is not available yet.") else texts.t("Message sent.")
+        if (done.queued) texts.t("Message queued. It will be sent at the next Send/Receive.") else texts.t("Message sent.")
     ComposeDone.Saved -> texts.t("Draft saved.")
     ComposeDone.Discarded, ComposeDone.Closed -> null
 }
@@ -90,13 +90,16 @@ internal class ComposeHost(
     /**
      * Another app asked for a message: a `mailto:` link (the core reads it, and the message is only ever
      * started, never sent), or something shared (text, links, files, read off the main thread under the caps).
-     * With a message already open nothing is taken in, and the owner is told so.
+     * With a message already open nothing is taken in, and the owner is told so. Whether it was taken.
      */
-    fun beginIncoming(incoming: Incoming, reader: ShareReader, ownAuthority: String) {
+    fun beginIncoming(incoming: Incoming, reader: ShareReader, ownAuthority: String): Boolean {
+        if (controller != null) {
+            busy()
+            return false
+        }
         when (incoming) {
-            is Incoming.Mailto -> if (controller == null) begin(ComposeStart.New(0uL, incoming.link)) else busy()
+            is Incoming.Mailto, is Incoming.Reply -> incoming.start?.let(::begin)
             is Incoming.Share -> {
-                if (controller != null) return busy()
                 scope.launch {
                     reading = true
                     val load = try {
@@ -122,6 +125,7 @@ internal class ComposeHost(
                 }
             }
         }
+        return true
     }
 
     private fun busy() {

@@ -26,15 +26,26 @@ macro_rules! failed {
 
 pub mod agent;
 pub mod arrivals;
+pub mod attext;
 pub mod catalog;
 pub mod cmd;
+pub mod columns;
 pub mod composing;
 mod conversations;
 pub mod counts;
+mod dav_aside;
+pub(crate) mod dav_cards;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dav_raw;
+pub mod decrypt;
+#[cfg(test)]
+mod decrypt_tests;
 mod digital_signature;
 #[cfg(test)]
 mod digital_signature_tests;
 pub mod gmail;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod import_mbox;
 pub mod import_pst;
 pub mod import_tree;
 pub mod io;
@@ -42,34 +53,66 @@ pub mod io;
 mod launchable_tests;
 pub mod list;
 #[cfg(test)]
+mod load_where_tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mailbox_lock;
+#[cfg(test)]
+mod mailbox_lock_tests;
+#[cfg(test)]
 mod mailbox_readers_tests;
 pub mod mark;
 #[cfg(test)]
 mod mark_tests;
 pub mod opening;
 #[cfg(test)]
+mod opening_kind_tests;
+#[cfg(test)]
 mod opening_tests;
+#[cfg(test)]
+mod openpgp_reader_tests;
 #[cfg(test)]
 mod openpgp_signature_tests;
 mod picture_fit;
+pub mod print;
+pub mod print_views;
 pub mod private_keys;
 #[cfg(test)]
 #[allow(dead_code)]
 mod private_keys_fixtures_tests;
 #[cfg(test)]
 mod private_keys_tests;
+mod rules_due;
 pub mod sample;
+#[cfg(test)]
+mod saved_search_unread_tests;
 pub mod send_warnings;
 pub mod sender_warnings;
 mod session;
+#[cfg(test)]
+mod signed_as_shown_tests;
+#[cfg(test)]
+mod signed_by_gnupg_tests;
+#[cfg(test)]
+mod signed_whole_tests;
+pub mod spelling;
+pub(crate) mod spill;
+#[cfg(test)]
+mod steps_aside_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod store_before;
 pub mod sync_driver;
+pub mod system_fonts;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 mod undo;
+pub mod unified;
+#[cfg(test)]
+mod unified_tests;
+mod unpushed_cache;
+#[cfg(test)]
+mod unpushed_cache_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod words;
 
@@ -77,19 +120,30 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+pub use digital_signature::background::{SignatureChecked, SignatureJob};
 pub use mailcraft_html as html;
 pub use mailcraft_mime_model as mime;
 pub use mailcraft_model as model;
 pub use mailcraft_time as time;
 pub use session::{
-    BodyFormat, BodyLater, BodyRead, CalView, Clock, Compose, ComposeMode, Doc, Drawn, Filter, InsertedSignature, Missing, Module, Pane, Part,
-    PeopleSort, Prefs, Quote, Scope, Selection, Session, SignatureEdit, SortBy, Stays, TaskFilter, TaskSort, ViewState, WordIndex,
+    AfterRemoval, BodyFormat, BodyLater, BodyRead, CalView, Clock, Compose, ComposeMode, Doc, Drawn, Filter, InsertedSignature, ListDates,
+    MAX_SELECTED_EVENTS, MAX_THEN_BY, Missing, Module, Pane, Part, PeopleSort, Prefs, Quote, READ_DELAY_MAX, ReadIn, RefusedDocument,
+    RefusedDocuments, Scope, SelectedEvent, Selection, Session, SignatureEdit, SortBy, SortKey, Stays, TaskFilter, TaskSort, ViewState, WordIndex,
+    clean_then_by,
 };
 
 /// What a message says instead of text that couldn't be read back from where the mailbox keeps
 /// it (`store::UNAVAILABLE`; the same words in every build).
 pub fn store_placeholder() -> &'static str {
     "[This message's text is unavailable: the file that keeps it is missing from the mailbox's content folder, or damaged.]"
+}
+
+/// Whether message `m` says [`store_placeholder`] in place of its text: one whose text couldn't be
+/// read here, or such a message in a copy of a mailbox, where that is all there is of its text.
+/// (A sender can write the same words: this may keep the message from being quoted or sent, never
+/// more.)
+pub(crate) fn says_unavailable(m: &mailcraft_model::Message) -> bool {
+    m.body.text == store_placeholder()
 }
 
 /// Why a command didn't run. Its `Display` is English (for the CLI, MCP and the control
@@ -369,11 +423,13 @@ pub mod p {
         if v.is_object() || v.is_null() { Ok(()) } else { Err(CmdError::Params("the parameters are an object".into())) }
     }
     /// Refuses any parameter but `known`: a caller that names what the command doesn't take
-    /// means something by it that the command would not do.
+    /// means something by it that the command would not do. `confirmed` is always taken: it is
+    /// the window's note that the owner said yes to the question asked before the command, and
+    /// it changes nothing the command does (a yes to Remove Imported Duplicates was refused).
     pub fn only(v: &Value, known: &[&str]) -> Result<(), CmdError> {
         match v {
             Value::Null => Ok(()),
-            Value::Object(map) => match map.keys().find(|k| !known.contains(&k.as_str())) {
+            Value::Object(map) => match map.keys().find(|k| k.as_str() != "confirmed" && !known.contains(&k.as_str())) {
                 Some(k) => Err(CmdError::Params(format!(
                     "`{k}` isn't a parameter of this command (it takes {})",
                     known.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")
@@ -413,6 +469,8 @@ pub mod p {
 }
 
 #[cfg(test)]
+mod account_oauth_tests;
+#[cfg(test)]
 mod agent_gate_tests;
 #[cfg(test)]
 mod agent_ids_tests;
@@ -425,7 +483,13 @@ mod category_rows_tests;
 #[cfg(test)]
 mod composing_tests;
 #[cfg(test)]
+mod conversations_tests;
+#[cfg(test)]
+mod counts_chunk_tests;
+#[cfg(test)]
 mod counts_tests;
+#[cfg(test)]
+mod draft_in_thread_tests;
 #[cfg(test)]
 mod ews_account_tests;
 #[cfg(test)]
@@ -437,6 +501,12 @@ mod gmail_tests;
 #[cfg(test)]
 mod imap_status_tests;
 #[cfg(test)]
+mod import_fold_tests;
+#[cfg(test)]
+mod import_mbox_tests;
+#[cfg(test)]
+mod import_originals_tests;
+#[cfg(test)]
 mod import_pst_calendar_tests;
 #[cfg(test)]
 mod import_pst_memory_tests;
@@ -447,9 +517,17 @@ mod import_pst_tests;
 #[cfg(test)]
 mod import_tests;
 #[cfg(test)]
+mod import_tree_large_tests;
+#[cfg(test)]
 mod import_tree_progress_tests;
 #[cfg(test)]
 mod import_tree_tests;
+#[cfg(test)]
+mod list_headings_tests;
+#[cfg(test)]
+mod list_in_view_tests;
+#[cfg(test)]
+mod list_multi_sort_tests;
 #[cfg(test)]
 mod list_sort_tests;
 #[cfg(test)]
@@ -457,11 +535,33 @@ mod many_folders_tests;
 #[cfg(test)]
 mod pop_out_tests;
 #[cfg(test)]
+mod print_tests;
+#[cfg(test)]
+mod read_delay_tests;
+#[cfg(test)]
+mod read_header_kept_tests;
+#[cfg(test)]
+mod read_pane_off_tests;
+#[cfg(test)]
+mod rules_due_tests;
+#[cfg(test)]
+mod search_budget_tests;
+#[cfg(test)]
+mod search_view_bench_tests;
+#[cfg(test)]
 mod send_warnings_tests;
 #[cfg(test)]
 mod sender_trust_tests;
 #[cfg(test)]
 mod sender_warnings_tests;
+#[cfg(test)]
+mod shared_namespace_tests;
+#[cfg(test)]
+mod shown_names_tests;
+#[cfg(test)]
+mod shown_text_tests;
+#[cfg(test)]
+mod spelling_tests;
 #[cfg(test)]
 mod strict_ids_all_tests;
 #[cfg(test)]
@@ -472,3 +572,5 @@ mod sync_driver_tests;
 mod tests;
 #[cfg(test)]
 mod undo_removes_mail_tests;
+#[cfg(test)]
+mod zimbra_account_tests;

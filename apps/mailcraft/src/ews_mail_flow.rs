@@ -83,7 +83,17 @@ fn answer(mut stream: TcpStream, standin: &StandIn, url: &str) -> std::io::Resul
     let mut body = vec![0u8; length];
     stream.read_exact(&mut body)?;
     let authorization = field("authorization").unwrap_or_default();
-    let request = HttpRequest::soap(url, &Secret::new(&authorization), String::from_utf8_lossy(&body).into_owned()).unwrap();
+    // The service's own address takes SOAP; the paths beside it (Autodiscover and the Offline
+    // Address Book, #1393) take what was asked of them, by method and path.
+    let mut line = head.lines().next().unwrap_or("").split(' ');
+    let (method, path) = (line.next().unwrap_or(""), line.next().unwrap_or("/"));
+    let origin = mailcraft_ews::oab::origin(url).unwrap();
+    let request = if url.ends_with(path) {
+        HttpRequest::soap(url, &Secret::new(&authorization), String::from_utf8_lossy(&body).into_owned()).unwrap()
+    } else {
+        let method = if method == "GET" { mailcraft_ews::Method::Get } else { mailcraft_ews::Method::Post };
+        HttpRequest::new(method, &format!("{origin}{path}"), &[("Authorization", &authorization)], body).unwrap()
+    };
     let response = block_on(standin.exchange(&request)).unwrap().unwrap();
     let mut out = format!(
         "HTTP/1.1 {} Answer\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: text/xml\r\n",
@@ -339,4 +349,85 @@ fn an_account_with_nothing_deleted_goes_on_from_the_folder_lists_state() {
         assert!(app.session.sync_status.starts_with("Up to date"), "{}", app.session.sync_status);
         assert!(!hierarchy(&app).is_empty(), "the folder list goes on from its state");
     }
+}
+
+/// A folder list read afresh has Projects in Apollo, which lies in Projects here, and Apollo only so that it can't
+/// be read (#3189; no server is known to send one, but Grommunio's, altered on the way, came to this). Apollo stays,
+/// with its mail, and the server is asked to move neither: each was taken to lie in the other, and the next run
+/// moved Projects to the top.
+#[test]
+fn a_folder_list_that_has_two_the_other_way_round_moves_none_on_the_server() {
+    let server = serve();
+    let [projects, apollo] = {
+        let mut state = server.standin.state();
+        let [projects, apollo] = ["Projects", "Apollo"].map(|name| state.add_folder(name));
+        state.folders.iter_mut().find(|f| f.id == apollo).unwrap().parent = projects.clone();
+        state.deliver(&apollo, "Kickoff", false);
+        [projects, apollo]
+    };
+    let (mut app, account) = window(&server);
+    send_receive(&mut app, json!({"account": account, "password": PASSWORD}));
+    let at = |app: &MailApp, id: &str| app.session.mailbox.folder_by_server(account, id).unwrap();
+    let [projects_here, apollo_here] = [&projects, &apollo].map(|id| at(&app, id));
+    let parents = |app: &MailApp| [projects_here, apollo_here].map(|id| app.session.mailbox.folder(id).unwrap().parent);
+    assert_eq!(parents(&app), [None, Some(projects_here)]);
+    {
+        let mut state = server.standin.state();
+        let top = state.folder_id("msgfolderroot").unwrap();
+        for f in &mut state.folders {
+            if f.id == projects {
+                f.parent.clone_from(&apollo);
+            } else if f.id == apollo {
+                (f.parent, f.name) = (top.clone(), String::new());
+            }
+        }
+        state.forget_sync_states();
+    }
+    for _ in 0..3 {
+        send_receive(&mut app, json!({"account": account}));
+        assert!(app.session.sync_status.starts_with("Up to date"), "{}", app.session.sync_status);
+        assert_eq!(parents(&app), [Some(apollo_here), None]);
+    }
+    let kickoff = here(&app, account, "Kickoff").map(|(_, folder, _)| folder);
+    assert_eq!(kickoff, Some(apollo_here), "with its mail");
+    let writes = server.standin.state().writes.clone();
+    assert!(writes.is_empty(), "{writes:?}");
+}
+
+/// Save Message As (#1561): the message as its server holds it, asked for through the host's own
+/// runner for the save though it is whole here already, and written byte for byte; made of its
+/// parts it would be another file.
+#[test]
+fn save_message_as_writes_the_message_as_the_server_holds_it() {
+    let server = serve();
+    let item = server.standin.state().deliver("inbox", "Minutes", false);
+    let received = b"Received: from relay.example.net by mx.example.org;\r\n\tWed, 14 Oct 2026 07:29:58 +0000\r\n\
+X-Odd-Field:   kept   as   it   came\r\nFrom: Zoe Park <zoe@example.org>\r\nTo: Ada <ada@example.org>\r\nSubject: Minutes\r\n\
+Message-ID: <minutes@example.org>\r\nDate: Wed, 14 Oct 2026 09:30:00 +0200\r\nMIME-Version: 1.0\r\n\
+Content-Type: multipart/mixed;\r\n boundary=\"=_one\"\r\n\r\n--=_one\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n\
+The minutes are attached.\r\n--=_one\r\nContent-Type: application/octet-stream; name=\"minutes.bin\"\r\n\
+Content-Disposition: attachment; filename=\"minutes.bin\"\r\nContent-Transfer-Encoding: base64\r\n\r\nAAECAwQF\r\nBgcICQoL\r\n--=_one--\r\n"
+        .to_vec();
+    if let Some(it) = server.standin.state().items.iter_mut().find(|it| it.id == item) {
+        it.mime = received.clone();
+    }
+    let (mut app, account) = window(&server);
+    send_receive(&mut app, json!({"account": account, "password": PASSWORD}));
+    let (minutes, ..) = here(&app, account, "Minutes").unwrap();
+    app.session.sel.messages = vec![minutes];
+    until(&mut app, &|app| !app.session.mailbox.message(minutes).unwrap().unfetched);
+    let rebuilt = app.execute("file.exportMessage", json!({"id": minutes})).unwrap();
+    assert_eq!(rebuilt["asReceived"], false, "an agent's call fetches nothing first");
+
+    let dir = std::env::temp_dir().join(format!("mailcraft-save-as-received-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Minutes.eml");
+    let asked = || server.standin.state().requests.iter().filter(|r| r.operation == "GetItem").count();
+    let before = asked();
+    assert_eq!(app.run("file.exportMessage", json!({"id": minutes, "path": path.to_string_lossy()})).unwrap()["pending"], "download");
+    until(&mut app, &|_| path.exists());
+    assert_eq!(std::fs::read(&path).unwrap(), received);
+    assert!(asked() > before, "its server was asked for it");
+    assert!(app.session.driver.fetch.for_save.is_none(), "nothing of it is held once it is written");
+    let _ = std::fs::remove_dir_all(&dir);
 }

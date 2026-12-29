@@ -53,6 +53,19 @@ fn a_plan_makes_a_request_for_the_calendar_alone() {
     assert!(calendar_request(&s, &gone, auth()).is_none());
 }
 
+/// A look at other days sends nothing up, a contact's change that waits either: that goes with the
+/// account's next full job (#287).
+#[test]
+fn a_look_at_other_days_takes_no_contacts_along() {
+    let (mut s, a) = session();
+    let full = plan(&mut s, a);
+    let around = s.calendar_stretch(a, full.window, false).unwrap();
+    s.run("people.new", &json!({"first": "Nadia", "email": "nadia@example.org", "account": a})).unwrap();
+    assert!(!mailcraft_engine::cmd::contacts_remote::contact_upload(&s, a).unwrap().ops.is_empty(), "a change waits");
+    assert!(calendar_request(&s, &full, auth()).unwrap().contacts.is_some_and(|c| !c.upload.ops.is_empty()));
+    assert!(calendar_request(&s, &around, auth()).unwrap().contacts.is_none());
+}
+
 #[test]
 fn a_job_started_is_told_to_the_engine_and_its_answer_taken_in() {
     let (mut s, a) = session();
@@ -118,7 +131,7 @@ fn a_job_that_ends_without_an_answer_says_so_and_one_for_another_mailbox_is_let_
     let (tx, rx) = channel::<GraphResult>();
     assert!(jobs.start(&mut s, &plan, auth(), 1_000.0, |_| Some(rx)));
     let mailbox = s.mailbox.clone();
-    s.replace_mailbox(mailbox);
+    s.replace_mailbox(mailbox, None);
     let _ = tx.send(GraphResult::default());
     assert!(matches!(jobs.poll(&s), CalendarPolled::Stale));
     assert!(!jobs.busy());
@@ -190,4 +203,20 @@ fn a_shared_mailboxs_calendar_is_judged_by_the_sign_in_it_is_opened_through() {
     // Somebody else's: refused.
     let theirs = Tokens { refresh: "r".into(), email: "mallory@example.net".into(), ..Default::default() };
     assert!(answered(&mut s, &mut jobs, &plan, theirs).foreign.is_some());
+}
+
+/// #1917: a contact change goes with the calendar's job, and the folders are read after it.
+#[test]
+fn a_contact_change_rides_the_job_and_the_folders_are_read_after_it() {
+    let (mut s, a) = session();
+    assert!(s.mailbox.account(a).unwrap().keeps_contacts());
+    let main = mailcraft_model::remote::ContactsDownload { account: a, email: "ada@example.org".into(), complete: true, ..Default::default() };
+    s.run("sync.applyContacts", &json!({"download": main})).unwrap();
+    s.run("people.new", &json!({"first": "Dee", "email": "dee@example.org"})).unwrap();
+    assert_eq!(s.mailbox.contact_changes.len(), 1);
+    // (Not the wide stretch: only the change going up has the folders read.)
+    let plan = CalendarPlan { directory: false, ..plan(&mut s, a) };
+    let asked = calendar_request(&s, &plan, auth()).unwrap().contacts.unwrap();
+    assert_eq!(asked.upload.ops.len(), 1);
+    assert!(asked.read, "the folders are read after what went up");
 }

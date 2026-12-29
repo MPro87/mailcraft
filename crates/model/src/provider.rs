@@ -35,6 +35,18 @@ fn with_password(service: &'static str, imap: &str, smtp: (&str, u16, Security),
     Preset { service, oauth: None, incoming: server(imap, 993, Security::Tls), outgoing: server(smtp.0, smtp.1, smtp.2), note }
 }
 
+/// Infomaniak's mail server, for every domain it hosts: Infomaniak's help page "Understanding
+/// messaging ports and protocols" (FAQ 468) names one host for IMAP (993, TLS) and SMTP (587,
+/// STARTTLS), the full address as the user name.
+const INFOMANIAK_MAIL: &str = "mail.infomaniak.com";
+
+/// Infomaniak: mail at the owner's own domain. Infomaniak's documents name no domain of its own
+/// for addresses, so it is found by name only ([`by_name`]), or by its IMAP host for calendars
+/// and contacts ([`dav_by_imap_host`]).
+fn infomaniak() -> Preset {
+    with_password("Infomaniak", INFOMANIAK_MAIL, (INFOMANIAK_MAIL, 587, Security::StartTls), "")
+}
+
 /// Outlook.com (`consumer`) or Microsoft 365 work and school mail.
 pub fn microsoft(consumer: bool) -> Preset {
     // Outlook.com sends through its own host; work and school mail through Office 365's.
@@ -82,6 +94,17 @@ pub fn authserv_ids(imap_host: &str) -> &'static [&'static str] {
     match imap_host.trim().trim_end_matches('.').to_ascii_lowercase().as_str() {
         "imap.gmail.com" => &["mx.google.com"],
         "imap.ionos.co.uk" | "imap.ionos.de" | "imap.ionos.com" | "imap.ionos.es" | "imap.ionos.fr" | "imap.ionos.it" => &["kundenserver.de"],
+        // iCloud Mail writes one header per check, each under an id of its own (seen on a
+        // tester's mail, 2026-12-05: `bimi.icloud.com; bimi=none`, `arc.icloud.com; arc=none`,
+        // `dmarc.icloud.com; dmarc=pass header.from=…`, `dkim-verifier.icloud.com; dkim=pass …`,
+        // `spf.icloud.com; spf=pass …`), so no one of them says what the others do; the caller
+        // reads them together (`auth_results::own_block`), in this order and only whole: should
+        // iCloud leave one out (`bimi`, `arc` with no record) or change the order, its mail stops
+        // vouching, which fails closed. It rests on the premise every stamping provider's does
+        // (`auth_results::from_stamping_provider`): iCloud writes its block on every message it
+        // takes in and removes one a sender wrote under its ids (RFC 8601 §5). Were it ever to
+        // deliver a message with none of its own, a sender's five at the top would vouch.
+        "imap.mail.me.com" => &["bimi.icloud.com", "arc.icloud.com", "dmarc.icloud.com", "dkim-verifier.icloud.com", "spf.icloud.com"],
         _ => &[],
     }
 }
@@ -122,15 +145,30 @@ const HOSTING_PLATFORMS: &[&str] = &[
     "myshopify.com",
 ];
 
+/// The states and territories of the United States, each a suffix under `.us` (`ca.us`).
+const US_STATES: &[&str] = &[
+    "ak", "al", "ar", "as", "az", "ca", "co", "ct", "dc", "de", "fl", "ga", "gu", "hi", "ia", "id", "il", "in", "ks", "ky", "la", "ma", "md", "me",
+    "mi", "mn", "mo", "ms", "mt", "nc", "nd", "ne", "nh", "nj", "nm", "nv", "ny", "oh", "ok", "or", "pa", "pr", "ri", "sc", "sd", "tn", "tx", "ut",
+    "va", "vi", "vt", "wa", "wi", "wv", "wy",
+];
+
+/// The levels under a state of the United States that are suffixes of their own: its schools'
+/// (`k12.ca.us`), community colleges' and libraries'.
+const US_STATE_LEVELS: &[&str] = &["k12", "cc", "lib"];
+
 /// Whether `domain` (in lower case) is a suffix anybody may have a name of their own under: a
-/// country's second level (`co.uk`) or a hosting platform (`github.io`). A name under it is
-/// somebody's; the suffix is nobody's.
+/// country's second level (`co.uk`), a state of the United States or a level under it
+/// (`ca.us`, `k12.ca.us`), or a hosting platform (`github.io`). A name under it is somebody's;
+/// the suffix is nobody's.
 // shortcut: the common ones, not the Public Suffix List; take that list if sites or servers come out wrong.
 pub fn is_public_suffix(domain: &str) -> bool {
+    let us_state = |name: &str| name.split_once('.').is_some_and(|(state, top)| top == "us" && US_STATES.contains(&state));
     HOSTING_PLATFORMS.contains(&domain)
         || domain
             .split_once('.')
             .is_some_and(|(second, top)| top.len() == 2 && top.bytes().all(|b| b.is_ascii_lowercase()) && COUNTRY_SECOND_LEVELS.contains(&second))
+        || us_state(domain)
+        || domain.split_once('.').is_some_and(|(level, state)| US_STATE_LEVELS.contains(&level) && us_state(state))
 }
 
 /// Whether `domain` (in lower case) is a hosting platform's or a name its customers have under
@@ -209,6 +247,7 @@ pub fn by_domain(domain: &str) -> Option<Preset> {
         "zoho.com" | "zohomail.com" => with_password("Zoho", "imap.zoho.com", ("smtp.zoho.com", 465, tls), ""),
         "gmx.com" | "gmx.us" => with_password("GMX", "imap.gmx.com", ("mail.gmx.com", 587, starttls), ""),
         "gmx.net" | "gmx.de" | "gmx.at" | "gmx.ch" => with_password("GMX", "imap.gmx.net", ("mail.gmx.net", 587, starttls), ""),
+        "web.de" => with_password("WEB.DE", "imap.web.de", ("smtp.web.de", 587, starttls), ""),
         "mail.com" => with_password("mail.com", "imap.mail.com", ("smtp.mail.com", 587, starttls), ""),
         d if d == "ymail.com" || d == "rocketmail.com" || d.starts_with("yahoo.") => {
             with_password("Yahoo", "imap.mail.yahoo.com", ("smtp.mail.yahoo.com", 465, tls), APP_PASSWORD)
@@ -323,13 +362,18 @@ pub struct DavPreset {
 }
 
 impl DavPreset {
+    /// Whether `host` (lower case, no port) is exactly the host of one of the preset's two
+    /// addresses: not a numbered one, and nothing that only looks like it.
+    pub fn names(&self, host: &str) -> bool {
+        let named = |address: &str| address.strip_prefix("https://").and_then(|rest| rest.split('/').next()) == Some(host);
+        named(self.caldav) || named(self.carddav)
+    }
+
     /// Whether `host` (lower case, no port) is one of the provider's own DAV hosts: the two
     /// addresses' hosts, or a numbered one (`p07-caldav.icloud.com`).
     pub fn trusts(&self, host: &str) -> bool {
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let named = |address: &str| address.strip_prefix("https://").and_then(|rest| rest.split('/').next()).is_some_and(|own| own == host);
-        named(self.caldav)
-            || named(self.carddav)
+        self.names(&host)
             || self.shards.iter().any(|tail| {
                 host.strip_suffix(tail)
                     .and_then(|front| front.strip_prefix('p'))
@@ -348,9 +392,23 @@ const ICLOUD_DAV: DavPreset = DavPreset {
 const FASTMAIL_DAV: DavPreset =
     DavPreset { service: "Fastmail", caldav: "https://caldav.fastmail.com/", carddav: "https://carddav.fastmail.com/", shards: &[] };
 
+/// Whether `host` is one of iCloud's own DAV hosts, as [`DavPreset::trusts`] has it: the only ones
+/// that take a user name and password their 401 does not always offer to take (#2689).
+pub fn is_icloud_dav(host: &str) -> bool {
+    ICLOUD_DAV.trusts(host)
+}
+
+/// Infomaniak's help pages for CalDAV and CardDAV (FAQ 1544, 2046, 2047) name one server for
+/// both, `sync.infomaniak.com`; its `/.well-known/caldav` and `/.well-known/carddav` lead to the
+/// root, which names the signed-in account's principal (#1832). The DAV user name is a short
+/// account name and the password the Infomaniak account's (or an app password), not the mail ones.
+const INFOMANIAK_DAV: DavPreset =
+    DavPreset { service: "Infomaniak", caldav: "https://sync.infomaniak.com/", carddav: "https://sync.infomaniak.com/", shards: &[] };
+
 /// The calendar and contacts servers of the provider whose address's domain this is (`icloud.com`,
 /// `fastmail.com`), or whose IMAP server (`imap.fastmail.com`) holds the account; `None` for any
-/// other domain. Only iCloud and Fastmail: the others wait until their public documents are checked.
+/// other domain. Only iCloud, Fastmail and (by its IMAP host) Infomaniak: the others wait until
+/// their public documents are checked.
 pub fn dav_by_domain(domain: &str) -> Option<DavPreset> {
     match domain.trim().trim_end_matches('.').to_ascii_lowercase().as_str() {
         "icloud.com" | "me.com" | "mac.com" => Some(ICLOUD_DAV),
@@ -364,12 +422,13 @@ pub fn dav_by_imap_host(imap_host: &str) -> Option<DavPreset> {
     match imap_host.trim().trim_end_matches('.').to_ascii_lowercase().as_str() {
         "imap.mail.me.com" => Some(ICLOUD_DAV),
         "imap.fastmail.com" => Some(FASTMAIL_DAV),
+        INFOMANIAK_MAIL => Some(INFOMANIAK_DAV),
         _ => None,
     }
 }
 
 /// From the provider's name, for an owner who says whose the account is (`microsoft365`,
-/// `outlook.com`, `google`, `yahoo`, `icloud`, `fastmail`).
+/// `outlook.com`, `google`, `yahoo`, `icloud`, `fastmail`, `infomaniak`).
 pub fn by_name(name: &str) -> Option<Preset> {
     let name: String = name.trim().to_ascii_lowercase().chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     match name.as_str() {
@@ -381,6 +440,7 @@ pub fn by_name(name: &str) -> Option<Preset> {
         "fastmail" => by_domain("fastmail.com"),
         "aol" => by_domain("aol.com"),
         "zoho" => by_domain("zoho.com"),
+        "infomaniak" => Some(infomaniak()),
         _ => None,
     }
 }
@@ -450,6 +510,9 @@ pub struct Discovered {
     /// How the owner signs in, as the servers' source wrote it: the address or one of its
     /// parts, `%EMAILADDRESS%`, `%EMAILLOCALPART%` or `%EMAILDOMAIN%`; empty for the address.
     pub username: String,
+    /// The identity provider the incoming server's document names for an OAuth 2.0 sign-in, as
+    /// an `https://` address; empty when it names none. Offered to the owner, never followed by itself.
+    pub oauth_issuer: String,
 }
 
 /// The hosts are the organisation's own: not for a log.

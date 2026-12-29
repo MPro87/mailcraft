@@ -5,16 +5,24 @@ package work.mailcraft.android
 import android.app.Activity
 import android.app.Application
 import android.os.Bundle
+import android.util.Log
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.mailcraft_mobile.Core
 import uniffi.mailcraft_mobile.CoreException
 import uniffi.mailcraft_mobile.Event
+
+/** The tag of the device log's lines on how long Send/Receive took (`adb logcat -s MailCraftSync`). */
+private const val SYNC_LOG_TAG = "MailCraftSync"
 
 /** The Rust core and what the app built on it, once both are ready. */
 internal class Opened(
@@ -22,6 +30,8 @@ internal class Opened(
     val hub: AccountsHub,
     val mail: MailListController,
     val settings: SettingsController,
+    /** New accounts whose first sync the owner said "Not now" to, held back over a restart. */
+    val holds: FirstSyncHolds,
 )
 
 /** What starting the Rust core has come to: under way, the core, or why there is none. */
@@ -111,13 +121,102 @@ class MailCraftApplication : Application() {
     }
 
     /**
+     * A new-mail notification's button ([NoticeActionReceiver]): [triage] made to [message] with the
+     * one core, opened when no window has (waited for no longer than [NOTICE_CORE_WAIT_MS]), in turn
+     * with the list's commands, and only while the message is still in the [folder] it was told of
+     * in (the core looks and acts in one step: one deleted twice would be gone for good). The mailbox
+     * is saved before the notification says it is done, so that the change outlives the process, and
+     * the system is asked for a run that takes it to the server now ([sendChangesSoon]). The notification is
+     * then taken away; when nothing could be done, a short word says so in its place
+     * ([confirmMailNotice]). [finished] is called when it is over, or after [NOTICE_BUDGET_MS] at the
+     * latest (the system gives a receiver little time; what is under way then goes on while the
+     * process lasts).
+     */
+    internal fun runNoticeButton(
+        triage: Triage,
+        message: ULong,
+        folder: ULong,
+        finished: () -> Unit,
+    ) {
+        val over = AtomicBoolean(false)
+        val finish = { if (over.compareAndSet(false, true)) finished() }
+        val work = scope.launch {
+            var outcome = NoticeOutcome.Failed
+            var texts: Texts? = null
+            try {
+                begin()
+                val phase = withTimeoutOrNull(NOTICE_CORE_WAIT_MS) { started.first { it !is Phase.Loading } }
+                val opened = (phase as? Phase.Ready)?.value ?: return@launch
+                texts = CoreTexts(opened.core)
+                val acted = try {
+                    opened.mail.inTurn({ opened.core.noticeCommand(message, folder, triage.command()) }) { it }
+                } catch (_: CoreException) {
+                    return@launch
+                }
+                if (opened.hub.saveNow()) outcome = if (acted) NoticeOutcome.Done else NoticeOutcome.Moved
+                if (acted) runCatching { sendChangesSoon(applicationContext) }
+            } finally {
+                val said = noticeConfirmation(outcome, texts ?: EnglishTexts)
+                if (said == null) {
+                    cancelMailNotice(applicationContext, message)
+                } else {
+                    confirmMailNotice(applicationContext, message, said)
+                }
+                finish()
+            }
+        }
+        val budget = scope.launch {
+            delay(NOTICE_BUDGET_MS)
+            finish()
+        }
+        work.invokeOnCompletion { budget.cancel() }
+    }
+
+    /** The owner swept an account's group of new-mail notifications, or one [message], away: no longer counted. */
+    internal fun forgetNoticeGroup(account: ULong, message: ULong?, stood: Int, finished: () -> Unit) {
+        val over = AtomicBoolean(false)
+        val finish = { if (over.compareAndSet(false, true)) finished() }
+        // Written before anything else: a process that ends before the core hears of it tells it at the next start.
+        val sweep = notices.sweep(account, message, stood)
+        if (sweep == null) return finish()
+        val work = scope.launch {
+            begin()
+            val phase = started.first { it !is Phase.Loading }
+            val core = (phase as? Phase.Ready)?.value?.core ?: return@launch
+            // (Else a group given back after this would count again what was swept away.)
+            noticesBack?.join()
+            tellSweep(notices, sweep, core::dismissNotice, core::forgetNotices)
+        }
+        // (The system gives a receiver little time; the work goes on after it while the process lasts.)
+        val budget = scope.launch {
+            delay(NOTICE_BUDGET_MS)
+            finish()
+        }
+        work.invokeOnCompletion {
+            budget.cancel()
+            finish()
+        }
+    }
+
+    /** What is kept of the new-mail groups, and of swipes the core has not heard of (private, never backed up). */
+    internal val notices by lazy { NoticeStore(File(noBackupFilesDir, "notices")) }
+
+    /** The groups still on the screen being given back to the core at the start ([resumeNoticeGroups]). */
+    @Volatile
+    private var noticesBack: Job? = null
+
+    /**
      * The mailbox is written when no window is on screen: the system may end the process after it.
      * (A core still opening has nothing of the owner's to write yet.)
      */
     internal fun saveNow() {
         val ready = startup.readyOrNull() ?: return
         // (A failure is shown and tried again; the core says so itself too, with a SaveFailed event.)
-        scope.launch { ready.hub.saveNow() }
+        scope.launch {
+            ready.hub.saveNow()
+            // What was done last goes to its server now: the system may freeze the app from here on.
+            if (ready.core.hasChangesWaiting()) runCatching { sendChangesSoon(applicationContext) }
+        }
     }
 
     // Setting up the system's certificate check and opening the core can each fail without
@@ -130,22 +229,31 @@ class MailCraftApplication : Application() {
             // The core keeps the mailbox itself: opened from here (a phone that has one keeps it),
             // saved after a change, at `saveNow` and when it ends. Private and left out of every
             // backup (the manifest's rules), as the mail is private.
-            val core = Core.open(
+            // The accounts the owner said "Not now" to are held from the core's opening, before
+            // anything of its own starts (the core keeps them in memory only).
+            val core = Core.openHolding(
                 AndroidPlatform(applicationContext, handback, foreground::get),
                 File(noBackupFilesDir, "mailbox").path,
+                DeviceHolds(applicationContext).load().toList(),
             )
             createChannels(applicationContext, channelSpecs(core::t))
             // (Made after the hub, which keeps the mailbox for it; the hub's first sync asks it for room,
             // and is set before this returns, so before any sign-in can end.)
             var settings: SettingsController? = null
+            val holds = FirstSyncHolds(DeviceHolds(applicationContext)) { account, held ->
+                core.holdBackgroundSync(account, held)
+            }
             val hub = AccountsHub(
                 api = CoreAccounts(core, handback),
                 texts = CoreTexts(core),
                 scope = scope,
                 save = { core.saveNow() },
                 copy = { text -> copyToClipboard(applicationContext, text) },
-                sync = { core.syncNow() },
+                sync = { account -> core.refreshMail(account) },
+                mailIn = { account -> core.mailIn(account) },
+                firstRound = { core.syncKeepingHolds() },
                 roomFor = { account, storageMb -> settings?.roomForFirstSync(account, storageMb) ?: false },
+                holds = holds,
             )
             val made = SettingsController(
                 api = CoreSettings(
@@ -154,11 +262,12 @@ class MailCraftApplication : Application() {
                     dir = noBackupFilesDir,
                     keep = { hub.saveNow() },
                     changed = { refreshRemindersSoon(core) },
+                    holds = holds,
                 ),
                 scope = scope,
             )
             settings = made
-            Opened(core, hub, MailListController(CoreMailSource(core)), made)
+            Opened(core, hub, MailListController(CoreMailSource(core)), made, holds)
         } catch (_: CoreException) {
             null
         } catch (_: LinkageError) {
@@ -177,7 +286,9 @@ class MailCraftApplication : Application() {
             events.register(opened.hub::handle)
             val onlyNewMail = { DeviceSwitches(applicationContext).load().newMailOnly }
             val remindersOn = { DeviceSwitches(applicationContext).load().reminders }
-            events.register(MailNotifier(applicationContext, opened.core::t, onlyNewMail, remindersOn)::handle)
+            val buttons = { DeviceNoticeButtons(applicationContext).load() }
+            val notifier = MailNotifier(applicationContext, opened.core::t, onlyNewMail, remindersOn, buttons, notices)
+            events.register(notifier::handle)
             // The words of what a background round says (a notification's "New mail") are the
             // window's language even when no window has opened (the owner's saved choice first).
             opened.core.setLanguage(LanguageChoice.inUse(this))
@@ -189,7 +300,16 @@ class MailCraftApplication : Application() {
             opened.mail.follow(opened.hub.syncing, opened.hub.syncNotice, opened.hub::syncNoticeShown, scope)
             // The reminders' alarms follow the core's schedule: at every open, and when it changed.
             events.register { event -> if (event is Event.ReminderScheduleChanged) refreshRemindersSoon(opened.core) }
+            // How long each part of Send/Receive took, for `adb logcat -s MailCraftSync`: numbers and
+            // account numbers only, never anything of the mail.
+            events.register { event -> if (event is Event.SyncLog) Log.i(SYNC_LOG_TAG, event.line) }
             events.launchIn(scope) { nextEvent(opened.core) }
+            // The core keeps the holds in memory only: the ones the owner left say so again at every start.
+            // The holds were given at the opening; said again here, an account that has gone is
+            // forgotten (one that fails here is said again before the background's round).
+            scope.launch { opened.holds.reapply() }
+            // The new-mail groups still on the screen from before this start are given back to the core.
+            noticesBack = scope.launch { resumeNoticeGroups(applicationContext, opened.core, notices) }
             refreshRemindersSoon(opened.core)
             // Send/Receive while the app is closed: one periodic run, kept if it is there already.
             // (WorkManager not starting is no reason to refuse the core: the window still works.)
