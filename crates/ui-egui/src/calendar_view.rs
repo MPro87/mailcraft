@@ -2230,7 +2230,7 @@ enum Edge {
     Hollow,
 }
 
-/// The colors of one event: a soft fill of its calendar's color, a stronger edge, and the inks.
+/// The colours of one event: a soft fill of its calendar's colour, a stronger edge, and the inks.
 struct Look {
     fill: Color32,
     edge: Color32,
@@ -2240,11 +2240,11 @@ struct Look {
     dim: Color32,
 }
 
-/// An event is a block tinted with its color `base` (its category's, or its calendar's) with a
-/// stronger edge down its left in its calendar's color, which also says how the time shows:
+/// An event is a block tinted with its colour `base` (its category's, or its calendar's) with a
+/// stronger edge down its left in its calendar's colour, which also says how the time shows:
 /// busy is solid, tentative hatched, working elsewhere dotted, free hollow and outlined.
 /// Tentative events without a category use a faint (60%) calendar tint. Out of office is purple.
-/// Canceled events fade; so, when `dim`, do those of a calendar that lies under another.
+/// Cancelled events fade; so, when `dim`, do those of a calendar that lies under another.
 fn look(ev: &Event, base: Color32, calendar: Color32, t: &Tokens, hovered: bool, dim: bool) -> Look {
     let soft = t.data_soft(hovered);
     let purple = mix(t.blue, t.red, 0.5);
